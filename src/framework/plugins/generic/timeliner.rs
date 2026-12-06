@@ -5,6 +5,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -176,10 +177,10 @@ impl Plugin for Timeliner {
                 continue;
             }
             if no_image {
-                eprintln!(
+                report_diagnostic(format_args!(
                     "WARNING  volatility3.framework.plugins: Automagic exception occurred: \
                      ValueError: Unable to run LayerStacker, single_location parameter not provided"
-                );
+                ));
             }
             // A plugin that needs a kernel of another system cannot be
             // satisfied. One that only reads the image itself always can.

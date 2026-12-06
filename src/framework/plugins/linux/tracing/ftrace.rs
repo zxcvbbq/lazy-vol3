@@ -8,6 +8,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -71,11 +72,11 @@ impl Plugin for CheckFtrace {
         // implementation says on the error stream and then reports an empty
         // listing rather than failing.
         if context.symbol_offset(&kernel, "ftrace_ops_list").is_err() {
-            eprintln!(
+            report_diagnostic(format_args!(
                 "ERROR    volatility3.plugins.linux.tracing.ftrace: The provided symbol table \
                  does not include the \"ftrace_ops_list\" symbol. This means you are either \
                  analyzing an unsupported kernel version or that your symbol table is corrupted."
-            );
+            ));
             return Ok(TreeGrid::new(columns_for(show_flags)));
         }
 

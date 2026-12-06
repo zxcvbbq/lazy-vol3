@@ -6,6 +6,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -68,7 +69,7 @@ impl Plugin for WindowStations {
         let stations = match scan_window_stations(&context, &kernel, &physical) {
             Ok(stations) => stations,
             Err(error) => {
-                eprintln!("NotImplementedError: {error}");
+                report_diagnostic(format_args!("NotImplementedError: {error}"));
                 grid.mark_aborted();
                 return Ok(grid);
             }
@@ -365,7 +366,7 @@ impl Plugin for Desktops {
         let table = match gui_table(&context, &kernel) {
             Ok(table) => table,
             Err(error) => {
-                eprintln!("NotImplementedError: {error}");
+                report_diagnostic(format_args!("NotImplementedError: {error}"));
                 grid.mark_aborted();
                 return Ok(grid);
             }
@@ -475,7 +476,7 @@ impl Plugin for DeskScan {
         let table = match gui_table(&context, &kernel) {
             Ok(table) => table,
             Err(error) => {
-                eprintln!("NotImplementedError: {error}");
+                report_diagnostic(format_args!("NotImplementedError: {error}"));
                 grid.mark_aborted();
                 return Ok(grid);
             }
@@ -566,7 +567,7 @@ impl Plugin for Windows {
         let stations = match scan_window_stations(&context, &kernel, &physical) {
             Ok(stations) => stations,
             Err(error) => {
-                eprintln!("NotImplementedError: {error}");
+                report_diagnostic(format_args!("NotImplementedError: {error}"));
                 grid.mark_aborted();
                 return Ok(grid);
             }

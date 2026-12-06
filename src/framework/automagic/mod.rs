@@ -30,6 +30,14 @@ use crate::framework::context::Context;
 use crate::framework::plugins::OperatingSystem;
 use crate::framework::symbols::intermed::SymbolFinder;
 
+/// How far opening a capture has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenPhase {
+    Stacking,
+    Probing(OperatingSystem),
+    Ready,
+}
+
 /// What automagic worked out about an image.
 pub struct AutomagicResult {
     /// The layer holding physical memory.
@@ -74,6 +82,17 @@ pub fn run(
     image: &Path,
     finder: &SymbolFinder,
 ) -> Result<AutomagicResult> {
+    run_with_progress(context, image, finder, |_| {})
+}
+
+/// Run the full automagic chain, reporting each stage as it starts.
+pub(crate) fn run_with_progress(
+    context: &Arc<Context>,
+    image: &Path,
+    finder: &SymbolFinder,
+    mut progress: impl FnMut(OpenPhase),
+) -> Result<AutomagicResult> {
+    progress(OpenPhase::Stacking);
     let mut result = stack_only(context, image)?;
     // Keep the identity with the open layer so retry does not reopen the file.
     if let Some(identity) = image_cache::identity(image) {
@@ -82,12 +101,22 @@ pub fn run(
             crate::framework::context::ConfigValue::Str(identity),
         );
     }
-    resolve(context, finder, &mut result);
+    resolve_with_progress(context, finder, &mut result, &mut progress);
+    progress(OpenPhase::Ready);
     Ok(result)
 }
 
 /// Resolve the kernel over the layers already registered in the context.
 pub(crate) fn resolve(context: &Arc<Context>, finder: &SymbolFinder, result: &mut AutomagicResult) {
+    resolve_with_progress(context, finder, result, &mut |_| {})
+}
+
+fn resolve_with_progress(
+    context: &Arc<Context>,
+    finder: &SymbolFinder,
+    result: &mut AutomagicResult,
+    progress: &mut impl FnMut(OpenPhase),
+) {
     result.notes.truncate(1);
     let remembered = context.config.get_string("automagic.image_identity")
         .and_then(|identity| image_cache::get(&identity));
@@ -99,6 +128,7 @@ pub(crate) fn resolve(context: &Arc<Context>, finder: &SymbolFinder, result: &mu
     }
     let mut selected: Option<(OperatingSystem, DetectedOs)> = None;
     for system in systems {
+        progress(OpenPhase::Probing(system));
         let physical = &result.physical_layer;
         let detected = match system {
             OperatingSystem::Windows => {

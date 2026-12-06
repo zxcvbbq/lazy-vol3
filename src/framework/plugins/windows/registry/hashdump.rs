@@ -5,6 +5,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::sync::Arc;
 
 use crate::error::{Result, VolatilityError};
@@ -56,10 +57,10 @@ impl Plugin for HashDump {
         match self.gather(context, config) {
             Ok(grid) => Ok(grid),
             Err(_) => {
-                eprintln!(
+                report_diagnostic(format_args!(
                     "WARNING  volatility3.plugins.windows.registry.hashdump: Hbootkey is not \
                      valid"
-                );
+                ));
                 Ok(TreeGrid::new(self.columns()))
             }
         }

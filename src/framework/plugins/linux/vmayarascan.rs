@@ -1,6 +1,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -57,7 +58,7 @@ impl Plugin for VmaYaraScan {
         let rules = match Rules::from_config(config) {
             Ok(rules) => rules,
             Err(error) => {
-                eprintln!("ERROR    volatility3.plugins.yarascan: {error}");
+                report_diagnostic(format_args!("ERROR    volatility3.plugins.yarascan: {error}"));
                 grid.mark_aborted();
                 return Ok(grid);
             }

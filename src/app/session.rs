@@ -23,6 +23,14 @@ pub struct Session {
 impl Session {
     /// Stack and identify the capture named by `options`.
     pub fn open(options: Launch) -> Result<Self> {
+        Self::open_with_progress(options, |_| {})
+    }
+
+    /// The same, reporting each stage of the initial analysis to the screen.
+    pub fn open_with_progress(
+        options: Launch,
+        progress: impl FnMut(automagic::OpenPhase),
+    ) -> Result<Self> {
         options.validate()?;
         let context = Arc::new(Context::new());
         context.config.set("automagic.offline", ConfigValue::Bool(options.offline));
@@ -31,7 +39,7 @@ impl Session {
             finder.add_custom_path(custom.clone());
         }
         context.set_symbol_finder(finder.clone());
-        let result = automagic::run(&context, &options.image, &finder)?;
+        let result = automagic::run_with_progress(&context, &options.image, &finder, progress)?;
         for note in &result.notes {
             log::info!("{note}");
         }

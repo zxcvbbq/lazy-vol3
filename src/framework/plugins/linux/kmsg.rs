@@ -5,6 +5,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -120,11 +121,11 @@ impl Plugin for Kmsg {
             return record_buffer(&context, &kernel, grid, "printk_log");
         }
         if !(has_symbol("prb") && has_type("printk_ringbuffer")) {
-            eprintln!(
+            report_diagnostic(format_args!(
                 "ERROR    volatility3.plugins.linux.kmsg: Unsupported kernel ring buffer \
                  implementation. Please file a bug on our issue tracker with your specific \
                  kernel version."
-            );
+            ));
             return Ok(grid);
         }
 
@@ -471,9 +472,9 @@ fn record_buffer(
         let record =
             context.object_from_template(template.clone(), &kernel.layer_name, base + current);
         let Ok(size) = record.member("len").and_then(|value| value.as_u64()) else {
-            eprintln!(
+            report_diagnostic(format_args!(
                 "WARNING  volatility3.plugins.linux.kmsg: Kmsg buffer msg length could not be read"
-            );
+            ));
             return Ok(grid);
         };
         if size == 0 {

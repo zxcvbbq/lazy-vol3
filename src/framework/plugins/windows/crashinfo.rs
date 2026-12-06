@@ -5,6 +5,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::sync::Arc;
 
 use crate::error::{Result, VolatilityError};
@@ -80,10 +81,10 @@ impl Plugin for CrashInfo {
             None => {
                 // Upstream says so on the error stream and then gives up with
                 // nothing to render at all, not even a header.
-                eprintln!(
+                report_diagnostic(format_args!(
                     "ERROR    volatility3.plugins.windows.crashinfo: This plugin requires a \
                      Windows crash dump"
-                );
+                ));
                 let mut grid = TreeGrid::new(self.columns());
                 grid.mark_discarded();
                 return Ok(grid);

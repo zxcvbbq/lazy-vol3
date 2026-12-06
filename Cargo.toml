@@ -44,6 +44,10 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 ureq = { version = "3.4.0", features = ["rustls"] }
 libz-sys = "1.1.29"
 capstone = { version = "0.14.0", default-features = false, features = ["full", "std", "arch_x86", "arch_arm", "arch_arm64"] }
+# Ratatui 0.29 pins unicode-width to 0.2.0, which conflicts with yara-x.
+ratatui = { version = "0.30", default-features = false, features = ["std"] }
+ratatui-crossterm = { version = "0.1", default-features = false, features = ["crossterm_0_28"] }
+crossterm = "0.28"
 
 [profile.release]
 # One codegen unit and whole program optimisation, then drop the symbol table:

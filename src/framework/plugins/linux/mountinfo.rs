@@ -1,6 +1,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -227,10 +228,10 @@ impl Plugin for MountInfo {
             }
         }
         if unfilterable {
-            eprintln!(
+            report_diagnostic(format_args!(
                 "WARNING  volatility3.plugins.linux.mountinfo: Could not filter by mount \
                  namespace id. This field is not available in this kernel."
-            );
+            ));
         }
         Ok(grid)
     }

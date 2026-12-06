@@ -6,6 +6,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -126,7 +127,7 @@ impl Plugin for NetStat {
         let table = match netscan::netscan_table(&context, &kernel) {
             Ok(table) => table,
             Err(error) => {
-                eprintln!("NotImplementedError: {error}");
+                report_diagnostic(format_args!("NotImplementedError: {error}"));
                 grid.mark_aborted();
                 return Ok(grid);
             }

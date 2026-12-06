@@ -6,6 +6,7 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use crate::framework::plugins::report_diagnostic;
 use std::sync::Arc;
 
 use crate::error::{Result, VolatilityError};
@@ -114,10 +115,10 @@ impl Plugin for ShimcacheMem {
         {
             find_in_processes(&context, &kernel, &table, &physical)
         } else {
-            eprintln!(
+            report_diagnostic(format_args!(
                 "WARNING  volatility3.plugins.windows.shimcachemem: Cannot parse shimcache \
                  entries for this version of Windows"
-            );
+            ));
             return Ok(grid);
         };
 

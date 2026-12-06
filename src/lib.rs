@@ -20,6 +20,7 @@ pub mod constants;
 pub mod error;
 pub mod framework;
 pub mod cli;
+pub mod ui;
 
 pub use error::{Result, VolatilityError};
 

@@ -579,9 +579,49 @@ pub fn set_output_directory(path: std::path::PathBuf) {
     *output_directory().write().unwrap() = Some(path);
 }
 
+struct RunOutput {
+    directory: std::path::PathBuf,
+    diagnostic: Option<String>,
+}
+
+thread_local! {
+    static RUN_OUTPUT: std::cell::RefCell<Option<RunOutput>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run on a dedicated plugin thread with its own extraction directory and diagnostics.
+pub(crate) fn with_run_output<T>(
+    directory: std::path::PathBuf,
+    run: impl FnOnce() -> T,
+) -> (T, Option<String>) {
+    RUN_OUTPUT.replace(Some(RunOutput {
+        directory,
+        diagnostic: None,
+    }));
+    // The worker thread exits on unwind, so its thread-local output is dropped too.
+    let result = run();
+    (result, RUN_OUTPUT.take().and_then(|output| output.diagnostic))
+}
+
+/// Report an engine diagnostic to the caller rather than printing over a terminal UI.
+pub fn report_diagnostic(message: std::fmt::Arguments<'_>) {
+    RUN_OUTPUT.with_borrow_mut(|output| {
+        if let Some(output) = output {
+            // shortcut: retain the latest diagnostic, add history if plugins need it.
+            output.diagnostic = Some(message.to_string());
+        } else {
+            eprintln!("{message}");
+        }
+    });
+}
+
 /// The full path a named output file takes.
 pub fn output_path(name: &str) -> std::path::PathBuf {
-    match output_directory().read().unwrap().clone() {
+    if let Some(path) = RUN_OUTPUT.with_borrow(|output| {
+        output.as_ref().map(|output| output.directory.join(name))
+    }) {
+        return path;
+    }
+    match &*output_directory().read().unwrap() {
         Some(directory) => directory.join(name),
         None => std::path::PathBuf::from(name),
     }
