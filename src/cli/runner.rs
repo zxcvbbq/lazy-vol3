@@ -8,9 +8,9 @@ use std::io::Write;
 use std::sync::Arc;
 
 use crate::error::{Result, VolatilityError};
-use crate::framework::automagic;
+use crate::framework::automagic::{self, AutomagicResult};
 use crate::framework::context::{ConfigValue, Configuration, Context};
-use crate::framework::plugins::{OperatingSystem, PluginRegistry};
+use crate::framework::plugins::{OperatingSystem, Plugin, PluginRegistry, RequirementKind};
 use crate::framework::renderers::csv::CsvRenderer;
 use crate::framework::renderers::json::JsonRenderer;
 use crate::framework::renderers::text::{PrettyTextRenderer, QuickTextRenderer};
@@ -243,120 +243,20 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
             return Ok(2);
         }
 
-        // Whether the plugin can run at all without the kernel's symbols. One
-        // that names a layer for a particular architecture needs the kernel's
-        // address space to have been built, and so needs them too.
-        let needs_kernel = plugin.needs_kernel()
-            || plugin.requirements().iter().any(|requirement| {
-                matches!(
-                    requirement.kind,
-                    crate::framework::plugins::RequirementKind::Kernel
-                ) || (matches!(
-                    requirement.kind,
-                    crate::framework::plugins::RequirementKind::TranslationLayer
-                ) && requirement.architectures.is_some())
-            });
-
-        // The whole chain runs whatever the plugin asked for. A plugin that
-        // names a layer without saying which architecture it wants is still
-        // given the topmost one that was built, so a plugin reading physical
-        // memory only by convention still sees the kernel's address space,
-        // and skipping the search here would hand it the file instead.
         let result = automagic::run(&context, image, &finder)?;
         for note in &result.notes {
             log::info!("{note}");
         }
-
-        // A plugin that names the layer it wants, rather than taking the
-        // kernel's, has it registered under that name.
-        let mut result = result;
-        if let (Some(wanted), Some(built)) = (
-            plugin.requirements().iter().find_map(|requirement| {
-                (requirement.kind
-                    == crate::framework::plugins::RequirementKind::TranslationLayer
-                    && requirement.architectures.is_none())
-                .then(|| requirement.name.clone())
-            }),
-            result.kernel_layer.clone(),
-        ) {
-            if wanted != built {
-                context.layers.rename(&built, &wanted);
-                result.kernel_layer = Some(wanted);
-            }
-        }
-
-        // A plugin that runs others needs to know what kind of image this is,
-        // since only plugins for that system can be satisfied.
-        config.set(
-            "operating_system",
-            ConfigValue::Str(result.operating_system.as_str().to_string()),
-        );
-        config.set("physical_layer", ConfigValue::Str(result.physical_layer.clone()));
-        if let Some(kernel_layer) = &result.kernel_layer {
-            config.set("primary", ConfigValue::Str(kernel_layer.clone()));
-        } else {
-            config.set(
-                "primary",
-                ConfigValue::Str(result.physical_layer.clone()),
-            );
-        }
-        if let Some(module) = &result.kernel_module {
-            config.set("kernel", ConfigValue::Str(module.clone()));
-        }
-
-        // A plugin written for one OS cannot work on another, and saying so is
-        // more useful than letting it fail on a missing symbol.
-        let required = plugin.operating_system();
-        if required != OperatingSystem::Any
-            && result.operating_system != OperatingSystem::Any
-            && required != result.operating_system
-        {
-            return Err(VolatilityError::Other(format!(
-                "Plugin '{}' targets {} but the image was identified as {}",
-                plugin.name(),
-                required.as_str(),
-                result.operating_system.as_str()
-            )));
-        }
-        // A plugin that names the architectures its layer may have cannot run
-        // on an image of another one, and the requirement is reported as unmet
-        // rather than the plugin failing part-way.
-        if let Some(layer) = &result.kernel_layer {
-            let architecture = context
-                .layers
-                .get(layer)
-                .ok()
-                .and_then(|handle| handle.metadata().get("architecture").cloned());
-            let mismatched = plugin.requirements().iter().any(|requirement| {
-                matches!(
-                    requirement.kind,
-                    crate::framework::plugins::RequirementKind::Kernel
-                        | crate::framework::plugins::RequirementKind::TranslationLayer
-                ) && match (requirement.architectures, &architecture) {
-                    (Some(wanted), Some(found)) => !wanted.contains(&found.as_str()),
-                    _ => false,
-                }
-            });
-            if mismatched {
+        match configure_image(plugin.as_ref(), &context, &result, &config) {
+            Err(VolatilityError::Unsatisfied(_)) => {
+                log::info!(
+                    "Could not satisfy the image requirements. Searched: {}",
+                    finder.base_paths().iter().map(|path| path.display().to_string())
+                        .collect::<Vec<_>>().join(", ")
+                );
                 return Err(report_unsatisfied(&plugin, false));
             }
-        }
-
-        // Only a plugin that asked for the kernel is blocked by its absence.
-        // One that reads raw memory runs regardless.
-        if needs_kernel && required != OperatingSystem::Any && result.kernel_module.is_none() {
-            // Where the symbols were looked for is useful and upstream does
-            // not say it, so it goes in the log rather than in the report.
-            log::info!(
-                "No symbols were found for this image. Searched: {}",
-                finder
-                    .base_paths()
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            return Err(report_unsatisfied(&plugin, false));
+            result => result?,
         }
     } else if plugin.requirements().iter().any(|requirement| {
         matches!(
@@ -465,6 +365,58 @@ pub fn run_cli(argv: &[String]) -> Result<i32> {
     }
 
     Ok(0)
+}
+
+/// Validate image requirements and supply framework-owned settings for one run.
+pub(crate) fn configure_image(
+    plugin: &dyn Plugin,
+    context: &Context,
+    image: &AutomagicResult,
+    config: &Configuration,
+) -> Result<()> {
+    let required = plugin.operating_system();
+    if required != OperatingSystem::Any
+        && image.operating_system != OperatingSystem::Any
+        && required != image.operating_system
+    {
+        return Err(VolatilityError::Other(format!(
+            "Plugin '{}' targets {} but the image was identified as {}",
+            plugin.name(), required.as_str(), image.operating_system.as_str()
+        )));
+    }
+
+    let primary = image.kernel_layer.as_ref().unwrap_or(&image.physical_layer);
+    let architecture = context.layers.get(primary)?.metadata().remove("architecture");
+    let mut missing = Vec::new();
+    for requirement in plugin.requirements() {
+        let value = match requirement.kind {
+            RequirementKind::Kernel => image.kernel_module.as_ref(),
+            RequirementKind::TranslationLayer => Some(primary),
+            _ => continue,
+        };
+        let architecture_ok = requirement.architectures.is_none_or(|wanted| {
+            architecture.as_deref().is_some_and(|found| wanted.contains(&found))
+        });
+        if let Some(value) = value.filter(|_| architecture_ok) {
+            config.set(requirement.name, ConfigValue::Str(value.clone()));
+        } else if !requirement.optional || requirement.architectures.is_some() {
+            missing.push(requirement.name);
+        }
+    }
+    if plugin.needs_kernel() && image.kernel_module.is_none() {
+        missing.push("kernel".to_string());
+    }
+    if !missing.is_empty() {
+        return Err(VolatilityError::Unsatisfied(missing));
+    }
+
+    config.set("operating_system", ConfigValue::Str(image.operating_system.as_str().into()));
+    config.set("physical_layer", ConfigValue::Str(image.physical_layer.clone()));
+    config.set("primary", ConfigValue::Str(primary.clone()));
+    if let Some(module) = &image.kernel_module {
+        config.set("kernel", ConfigValue::Str(module.clone()));
+    }
+    Ok(())
 }
 
 /// Read a configuration file and apply the settings it holds.

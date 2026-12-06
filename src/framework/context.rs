@@ -206,7 +206,7 @@ pub struct Context {
     modules: RwLock<HashMap<String, Arc<Module>>>,
     /// Where to find symbol files, so a plugin that needs one of the bundled
     /// tables can load it without being handed the search path.
-    symbol_paths: RwLock<Vec<std::path::PathBuf>>,
+    symbol_finder: RwLock<crate::framework::symbols::intermed::SymbolFinder>,
 }
 
 impl Default for Context {
@@ -222,7 +222,7 @@ impl Context {
             symbol_space: SymbolSpace::new(),
             config: Configuration::new(),
             modules: RwLock::new(HashMap::new()),
-            symbol_paths: RwLock::new(Vec::new()),
+            symbol_finder: RwLock::default(),
         }
     }
 
@@ -232,14 +232,16 @@ impl Context {
 
     /// Record where symbol files may be found.
     pub fn set_symbol_paths(&self, paths: Vec<std::path::PathBuf>) {
-        *self.symbol_paths.write().unwrap() = paths;
+        self.set_symbol_finder(crate::framework::symbols::intermed::SymbolFinder::new(paths));
+    }
+
+    pub fn set_symbol_finder(&self, finder: crate::framework::symbols::intermed::SymbolFinder) {
+        *self.symbol_finder.write().unwrap() = finder;
     }
 
     /// A finder over the directories this run searches for symbols.
     pub fn symbol_finder(&self) -> crate::framework::symbols::intermed::SymbolFinder {
-        crate::framework::symbols::intermed::SymbolFinder::new(
-            self.symbol_paths.read().unwrap().clone(),
-        )
+        self.symbol_finder.read().unwrap().clone()
     }
 
     /// Let a second name refer to an existing symbol table.

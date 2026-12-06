@@ -193,7 +193,7 @@ impl BannerIndex {
         for (identifier, location) in finder.list(sub_path) {
             match location.banner() {
                 Some(banner) => {
-                    entries.insert(banner, location.clone());
+                    entries.entry(banner).or_insert(location);
                 }
                 None => log::debug!("No kernel banner in symbol file '{identifier}'"),
             }

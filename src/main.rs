@@ -5,6 +5,9 @@
 
 use std::process::ExitCode;
 
+use clap::Parser;
+use lazy_vol3::app::{Launch, Session};
+
 /// A symbol file is hundreds of thousands of small allocations and a scan is a
 /// steady stream of larger ones, which is exactly the workload a general
 /// purpose allocator handles least well.
@@ -12,6 +15,17 @@ use std::process::ExitCode;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> ExitCode {
-    eprintln!("usage: lazy-vol3 <capture> [--custom <folder>]");
-    ExitCode::from(2)
+    let options = Launch::parse();
+    match Session::open(options) {
+        Ok(session) => {
+            for note in &session.result().notes {
+                println!("{note}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(2)
+        }
+    }
 }

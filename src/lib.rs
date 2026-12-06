@@ -15,6 +15,7 @@
 //! the Volatility Software License 1.0
 //! (https://www.volatilityfoundation.org/license/vsl-v1.0).
 
+pub mod app;
 pub mod constants;
 pub mod error;
 pub mod framework;

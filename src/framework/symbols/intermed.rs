@@ -272,13 +272,15 @@ impl SymbolLocation {
 }
 
 /// Finds symbol files under a set of base directories.
+#[derive(Clone, Default)]
 pub struct SymbolFinder {
     base_paths: Vec<PathBuf>,
+    custom: Option<PathBuf>,
 }
 
 impl SymbolFinder {
     pub fn new(base_paths: Vec<PathBuf>) -> Self {
-        Self { base_paths }
+        Self { base_paths, custom: None }
     }
 
     pub fn with_defaults() -> Self {
@@ -293,6 +295,28 @@ impl SymbolFinder {
         if !self.base_paths.contains(&path) {
             self.base_paths.insert(0, path);
         }
+    }
+
+    /// Search `path` ahead of everything else.
+    ///
+    /// A folder named by the caller is either a Volatility-style root, with
+    /// the operating systems as sub-directories, or a folder of loose ISFs
+    /// with no sub-directories at all. The second is made to answer for every
+    /// operating system, since a loose file names nothing else.
+    pub fn add_custom_path(&mut self, path: PathBuf) {
+        self.base_paths.retain(|base| base != &path);
+        self.base_paths.insert(0, path.clone());
+        self.custom = Some(path);
+    }
+
+    fn directories(&self, sub_path: &str) -> impl Iterator<Item = PathBuf> + '_ {
+        let sub_path = PathBuf::from(sub_path);
+        self.base_paths.iter().flat_map(move |base| {
+            let flat = self.custom.as_ref() == Some(base) && !sub_path.as_os_str().is_empty();
+            [Some(base.join(&sub_path)), flat.then(|| base.clone())]
+                .into_iter()
+                .flatten()
+        })
     }
 
     /// Find a symbol file named `filename` under `sub_path` (`windows`,
@@ -314,20 +338,13 @@ impl SymbolFinder {
 
     /// The same search, over the directories only.
     fn find_on_disk(&self, sub_path: &str, filename: &str) -> Option<SymbolLocation> {
-        for base in &self.base_paths {
-            let directory = base.join(sub_path);
+        for directory in self.directories(sub_path) {
             for extension in ISF_EXTENSIONS {
                 let candidate = directory.join(format!("{filename}{extension}"));
                 if candidate.is_file() {
                     return Some(SymbolLocation::File(candidate));
                 }
             }
-        }
-
-        // Finally try looking in zip files, which is how large symbol packs
-        // are usually distributed.
-        for base in &self.base_paths {
-            let directory = base.join(sub_path);
             if let Some(found) = self.search_archives(&directory, filename) {
                 return Some(found);
             }
@@ -375,27 +392,27 @@ impl SymbolFinder {
     /// Every symbol file available under `sub_path`, as `(identifier, location)`.
     pub fn list(&self, sub_path: &str) -> Vec<(String, SymbolLocation)> {
         let mut found = Vec::new();
-        for base in &self.base_paths {
-            let directory = base.join(sub_path);
+        let mut seen = std::collections::HashSet::new();
+        for directory in self.directories(sub_path) {
             let Ok(entries) = std::fs::read_dir(&directory) else {
                 continue;
             };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let mut paths: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+            paths.sort_unstable();
+            for path in paths {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                     continue;
                 };
-                if let Some(extension) = ISF_EXTENSIONS
+                if let Some(identifier) = ISF_EXTENSIONS
                     .iter()
-                    .find(|extension| name.ends_with(**extension))
+                    .find_map(|ext| name.strip_suffix(ext))
+                    .filter(|_| path.is_file())
+                    .filter(|identifier| seen.insert((*identifier).to_string()))
                 {
-                    let identifier = name.trim_end_matches(extension).to_string();
-                    found.push((identifier, SymbolLocation::File(path.clone())));
+                    found.push((identifier.to_string(), SymbolLocation::File(path)));
                 }
             }
         }
-        found.sort_by(|a, b| a.0.cmp(&b.0));
-        found.dedup_by(|a, b| a.0 == b.0);
         found
     }
 }
