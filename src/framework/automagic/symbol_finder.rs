@@ -18,6 +18,9 @@ use crate::error::Result;
 use crate::framework::context::Context;
 use crate::framework::layers::scanners::{scan_layer_until, RegExScanner};
 use crate::framework::symbols::intermed::{SymbolFinder, SymbolLocation};
+use crate::framework::symbols::isf::IsfFile;
+
+use super::{DEFAULT_ISF_INDEX, RemoteIndex, remote_isf};
 
 /// A banner found in an image, with where it was found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +177,87 @@ pub fn first_known_banner(
         false
     })?;
     Ok(matched)
+}
+
+pub(super) struct BannerMatch {
+    pub found: FoundBanner,
+    pub symbols: Option<(SymbolLocation, IsfFile)>,
+    pub note: Option<String>,
+}
+
+/// Identify a banner, preferring any installed match before loading the provider.
+pub(super) fn resolve_banner(
+    context: &Arc<Context>,
+    physical_layer: &str,
+    finder: &SymbolFinder,
+    sub_path: &str,
+    prefix: &str,
+    remembered: Option<FoundBanner>,
+    supported: impl Fn(&str) -> bool,
+) -> Result<Option<BannerMatch>> {
+    let local = BannerIndex::build(finder, sub_path);
+    let mut candidates = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut matched = None;
+    let mut visit = |found: FoundBanner| {
+        if !found.banner.starts_with(prefix) || !seen.insert(found.banner.clone()) {
+            return true;
+        }
+        if supported(&found.banner) {
+            if let Some(location) = local.lookup(&found.banner) {
+                match location.load() {
+                    Ok(file) => {
+                        matched = Some(BannerMatch { found, symbols: Some((location.clone(), file)), note: None });
+                        return false;
+                    }
+                    Err(error) => log::warn!("Could not read {}: {error}", location.display()),
+                }
+            }
+        }
+        candidates.push(found);
+        true
+    };
+    if remembered.is_none_or(&mut visit) {
+        scan_banners(context, physical_layer, visit)?;
+    }
+    if let Some(matched) = matched {
+        return Ok(Some(matched));
+    }
+    let eligible = || candidates.iter().filter(|found| supported(&found.banner));
+    let Some(first) = eligible().next().or_else(|| candidates.first()) else {
+        return Ok(None);
+    };
+    for found in eligible() {
+        if let Some(symbols) = remote_isf::cached_symbols(&found.banner) {
+            return Ok(Some(BannerMatch { found: found.clone(), symbols: Some(symbols), note: None }));
+        }
+    }
+
+    let mut note = None;
+    if eligible().next().is_some() {
+        let offline = crate::framework::cache::offline_for(context);
+        let url = crate::framework::cache::remote_url().unwrap_or_else(|| DEFAULT_ISF_INDEX.to_string());
+        match RemoteIndex::from_url_with_policy(&url, offline) {
+            Ok(index) => {
+                for found in eligible() {
+                    let Some(urls) = index.lookup(&found.banner).or_else(|| index.prefix_lookup(&found.banner)) else {
+                        continue;
+                    };
+                    if offline {
+                        note = Some("The matching symbol file is not cached for offline use".into());
+                        break;
+                    }
+                    match remote_isf::fetch_symbols(urls, &found.banner, offline) {
+                        Ok(symbols) => return Ok(Some(BannerMatch { found: found.clone(), symbols: Some(symbols), note: None })),
+                        Err(error) => note = Some(format!("Could not fetch matching symbols: {error}")),
+                    }
+                }
+            }
+            Err(error) if !offline => note = Some(format!("Could not read the symbol index: {error}")),
+            Err(_) => {}
+        }
+    }
+    Ok(Some(BannerMatch { found: first.clone(), symbols: None, note }))
 }
 
 /// An index from banner text to the symbol file that declares it.

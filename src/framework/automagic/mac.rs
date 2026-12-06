@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use crate::error::Result;
-use crate::framework::automagic::symbol_finder::{first_known_banner, BannerIndex};
+use crate::framework::automagic::symbol_finder::resolve_banner;
 use crate::framework::automagic::DetectedOs;
 use crate::framework::context::{Context, Module};
 use crate::framework::layers::intel::{IntelLayer, INTEL_32E};
@@ -29,66 +29,42 @@ pub fn detect(
     physical_layer: &str,
     finder: &SymbolFinder,
 ) -> Result<Option<DetectedOs>> {
-    // As for Linux: knowing which banners we have symbols for lets the scan
-    // stop at the first useful one.
-    let index = BannerIndex::build(finder, "mac");
-    if index.is_empty() {
-        log::debug!("No Mac symbol files are installed");
+    let supported = |banner: &str| banner.starts_with("Darwin Kernel Version 10.");
+    let Some(matched) = resolve_banner(context, physical_layer, finder, "mac", BANNER_PREFIX, None, supported)? else {
         return Ok(None);
+    };
+    let banner = &matched.found.banner;
+    let supported = supported(banner);
+    let missing = |note: String| Some(DetectedOs {
+        layer_name: None,
+        module_name: None,
+        supported,
+        note: Some(format!("{banner}: {note}")),
+    });
+    if !supported {
+        return Ok(missing("Only 64-bit Darwin 10.x captures are supported".into()));
     }
+    let Some((location, file)) = matched.symbols else {
+        return Ok(missing(matched.note.unwrap_or_else(|| "No matching symbol file".into())));
+    };
+    // IdlePML4 is already a physical address.
+    let Some(dtb) = file.symbols.get("IdlePML4").map(|symbol| symbol.address) else {
+        return Ok(missing("Symbol file has no IdlePML4".into()));
+    };
+    log::info!("Matched banner '{banner}' to symbols at {}", location.display());
+    let table_name = context.symbol_space.free_table_name("kernel_symbols");
+    let table = create_table(&table_name, file);
+    table.set_source(location.url());
+    context.add_symbol_table(table);
 
-    let banners = first_known_banner(context, physical_layer, BANNER_PREFIX, |banner| {
-        index.lookup(banner).is_some()
-    })?
-    .into_iter()
-    .collect::<Vec<_>>();
-    if banners.is_empty() {
-        return Ok(None);
-    }
-
-    for found in &banners {
-        let Some(location) = index.lookup(&found.banner) else {
-            continue;
-        };
-        log::info!(
-            "Matched banner '{}' to symbols at {}",
-            found.banner,
-            location.display()
-        );
-
-        let table_name = context.symbol_space.free_table_name("kernel_symbols");
-        let table = create_table(&table_name, location.load()?);
-        table.set_source(location.url());
-        context.add_symbol_table(table);
-
-        // The Mac kernel's page tables are reached through the IdlePML4, whose
-        // symbol address is a physical one already, so no conversion from a
-        // virtual mac address is needed and ASLR is not accounted for here.
-        let qualified = crate::framework::symbols::join_name(&table_name, "IdlePML4");
-        let Ok(symbol) = context.symbol_space.get_symbol(&qualified) else {
-            log::debug!("Symbol file has no IdlePML4; cannot locate page tables");
-            continue;
-        };
-
-        let layer_name = context.layers.free_name("layer_name");
-        context.layers.add(Arc::new(IntelLayer::new(
-            &layer_name,
-            physical_layer,
-            symbol.address,
-            INTEL_32E,
-        )));
-
-        let module_name = "kernel".to_string();
-        context.add_module(
-            Module::new(&module_name, &table_name, &layer_name, 0)
-                .with_absolute_addresses(true),
-        );
-
-        return Ok(Some(DetectedOs {
-            layer_name,
-            module_name: Some(module_name),
-        }));
-    }
-
-    Ok(None)
+    let layer_name = context.layers.free_name("layer_name");
+    context.layers.add(Arc::new(IntelLayer::new(&layer_name, physical_layer, dtb, INTEL_32E)));
+    let module_name = "kernel".to_string();
+    context.add_module(Module::new(&module_name, &table_name, &layer_name, 0).with_absolute_addresses(true));
+    Ok(Some(DetectedOs {
+        layer_name: Some(layer_name),
+        module_name: Some(module_name),
+        supported,
+        note: Some(format!("Kernel symbols: {}", location.display())),
+    }))
 }

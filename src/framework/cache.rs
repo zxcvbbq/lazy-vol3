@@ -29,8 +29,10 @@ pub fn directory() -> Option<PathBuf> {
     }
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))?;
-    Some(base.join("volatility3"))
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")));
+    base.map(|path| path.join("volatility3")).or_else(|| {
+        std::env::var_os("LOCALAPPDATA").map(|path| PathBuf::from(path).join("lazy-vol3"))
+    })
 }
 
 /// A named place inside the cache.
@@ -71,6 +73,11 @@ pub fn set_offline(offline: bool) {
 
 pub fn offline() -> bool {
     *offline_flag().read().unwrap()
+}
+
+/// A session carries its own network policy. Legacy callers use the CLI setting.
+pub(crate) fn offline_for(context: &crate::framework::context::Context) -> bool {
+    context.config.get_bool("automagic.offline").unwrap_or_else(offline)
 }
 
 /// Where symbol files are fetched from, when they are.

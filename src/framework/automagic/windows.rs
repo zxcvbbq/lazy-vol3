@@ -388,6 +388,15 @@ pub fn detect(
     physical_layer: &str,
     finder: &SymbolFinder,
 ) -> Result<Option<DetectedOs>> {
+    detect_with_layer(context, physical_layer, finder, None)
+}
+
+pub(super) fn detect_with_layer(
+    context: &Arc<Context>,
+    physical_layer: &str,
+    finder: &SymbolFinder,
+    existing_layer: Option<&str>,
+) -> Result<Option<DetectedOs>> {
     // What a previous run learned about this exact file. Every one of those
     // answers is checked again below rather than believed.
     let remembered = context
@@ -401,6 +410,7 @@ pub fn detect(
     let known = context
         .config
         .get_int("automagic.declared_dtb")
+        .or_else(|| existing_layer.and_then(|_| context.config.get_int("automagic.dtb")))
         .filter(|dtb| *dtb > 0)
         .map(|dtb| dtb as u64)
         .or_else(|| {
@@ -429,9 +439,14 @@ pub fn detect(
         _ => WINDOWS_INTEL_32E,
     };
 
-    let layer_name = context.layers.free_name("layer_name");
-    let layer = IntelLayer::new(&layer_name, physical_layer, dtb, config);
-    context.layers.add(Arc::new(layer));
+    let layer_name = match existing_layer {
+        Some(layer) => layer.to_string(),
+        None => {
+            let name = context.layers.free_name("layer_name");
+            context.layers.add(Arc::new(IntelLayer::new(&name, physical_layer, dtb, config)));
+            name
+        }
+    };
 
     context.config.set(
         "automagic.dtb",
@@ -471,39 +486,45 @@ pub fn detect(
 
     let Some(found) = found else {
         return Ok(Some(DetectedOs {
-            layer_name,
+            layer_name: Some(layer_name),
             module_name: None,
+            supported: true,
+            note: Some("Could not identify the kernel PDB".into()),
         }));
     };
 
     let identity = found.candidate.symbol_file_name();
     let directory = found.candidate.symbol_directory();
-    let location = match finder.find(&directory, &identity) {
-        Some(location) => location,
-        // Nothing describes this kernel yet, so the database Microsoft
-        // publishes for it is fetched and turned into one.
-        None => match build_symbols(&found.candidate, finder) {
-            Ok(location) => location,
+    let cached = cached_isf_path(&found.candidate).ok().filter(|path| path.is_file())
+        .map(crate::framework::symbols::intermed::SymbolLocation::File);
+    let local = finder.find(&directory, &identity).into_iter().chain(cached)
+        .find_map(|location| match location.load() {
+            Ok(file) => Some((location, file)),
             Err(error) => {
-                log::warn!(
-                    "This kernel is described by {directory}/{identity}, \
-                     which is not installed and could not be built: {error}"
-                );
-                return Ok(Some(DetectedOs {
-                    layer_name,
-                    module_name: None,
-                }));
+                log::warn!("Could not load {}: {error}", location.display());
+                None
             }
-        },
+        });
+    let symbols = match local {
+        Some(symbols) => Ok(symbols),
+        None => build_symbols(&found.candidate, crate::framework::cache::offline_for(context)),
     };
-    log::info!(
-        "Matched kernel {identity} to symbols at {}",
-        location.display()
-    );
+    let (location, file) = match symbols {
+        Ok(symbols) => symbols,
+        Err(error) => {
+            return Ok(Some(DetectedOs {
+                layer_name: Some(layer_name),
+                module_name: None,
+                supported: true,
+                note: Some(format!("Could not resolve {directory}/{identity}: {error}")),
+            }));
+        }
+    };
+    log::info!("Matched kernel {identity} to symbols at {}", location.display());
 
     let started = std::time::Instant::now();
     let table_name = context.symbol_space.free_table_name("symbol_table_name");
-    let table = create_table(&table_name, location.load()?);
+    let table = create_table(&table_name, file);
     table.set_source(location.url());
     context.add_symbol_table(table);
     log::debug!("Loading the symbol table took {:?}", started.elapsed());
@@ -558,8 +579,10 @@ pub fn detect(
     }
 
     Ok(Some(DetectedOs {
-        layer_name,
+        layer_name: Some(layer_name),
         module_name: Some(module_name),
+        supported: true,
+        note: Some(format!("Kernel symbols: {}", location.display())),
     }))
 }
 
@@ -622,43 +645,26 @@ mod tests {
 
 /// Build a symbol file for a kernel nothing yet describes.
 ///
-/// Microsoft publishes a database for every binary it ships, named by the
-/// identifier the binary carries. Fetching that database and converting it
-/// gives the same description a symbol pack would, and it is written into the
-/// symbol directory so the work is done only once.
+fn cached_isf_path(candidate: &pdbscan::KernelCandidate) -> Result<std::path::PathBuf> {
+    crate::framework::cache::entry("windows-isf")
+        .map(|base| base.join(candidate.symbol_directory()).join(format!("{}.json", candidate.symbol_file_name())))
+        .ok_or_else(|| crate::error::VolatilityError::Other("No cache directory is available for Windows symbols".into()))
+}
+
+/// Convert the Microsoft PDB and keep the result in the application cache.
 fn build_symbols(
     candidate: &pdbscan::KernelCandidate,
-    finder: &SymbolFinder,
-) -> Result<crate::framework::symbols::intermed::SymbolLocation> {
+    offline: bool,
+) -> Result<(crate::framework::symbols::intermed::SymbolLocation, crate::framework::symbols::isf::IsfFile)> {
     use crate::framework::symbols::intermed::SymbolLocation;
     use crate::framework::symbols::windows::{pdb, pdbconv};
 
-    let identity = candidate.symbol_file_name();
-    let database = candidate.pdb_name.trim_end_matches('\0').to_string();
-    log::info!("Fetching {database} for {identity} from the symbol server");
-
-    let raw = pdb::fetch(&database, &candidate.guid, candidate.age)?;
-    let isf = pdbconv::to_isf(&raw, &database, &candidate.guid, candidate.age)?;
-    let json = serde_json::to_vec(&isf)
-        .map_err(|error| crate::error::VolatilityError::Other(format!("{error}")))?;
-
-    // The first directory that can be written to is where it is kept, so a
-    // later run finds it without fetching anything.
-    let written = finder.base_paths().iter().find_map(|base| {
-        let directory = base.join(candidate.symbol_directory());
-        std::fs::create_dir_all(&directory).ok()?;
-        let path = directory.join(format!("{identity}.json"));
-        std::fs::write(&path, &json).ok()?;
-        Some(path)
-    });
-
-    match written {
-        Some(path) => {
-            log::info!("Built {} from {database}", path.display());
-            Ok(SymbolLocation::File(path))
-        }
-        None => Err(crate::error::VolatilityError::Other(
-            "Nowhere to keep the symbols that were built".to_string(),
-        )),
-    }
+    let path = cached_isf_path(candidate)?;
+    let database = candidate.pdb_name.trim_end_matches('\0');
+    let raw = pdb::fetch_with_policy(database, &candidate.guid, candidate.age, offline)?;
+    let isf = pdbconv::to_isf(&raw, database, &candidate.guid, candidate.age)?;
+    let file = crate::framework::symbols::isf::IsfFile::from_value(&isf)?;
+    let json = serde_json::to_vec(&isf)?;
+    super::remote_isf::write_cache(&path, &json)?;
+    Ok((SymbolLocation::File(path), file))
 }

@@ -81,6 +81,8 @@ fn unknown_capture_reuses_its_physical_layer_and_exposes_generic_plugins() {
             &layers.get(physical_name).unwrap()
         ));
     }
+    let regex = registry.get("regexscan.RegExScan").unwrap();
+    assert!(session.run(regex.as_ref(), &[("pattern".into(), "absent".into())]).unwrap().is_empty());
     let windows = registry.get("windows.pslist.PsList").unwrap();
     assert!(session.run(windows.as_ref(), &[]).is_err());
     assert!(

@@ -17,6 +17,11 @@ pub mod linux;
 pub mod mac;
 pub mod symbol_finder;
 
+pub use remote_isf::RemoteIndex;
+
+pub const DEFAULT_ISF_INDEX: &str =
+    "https://raw.githubusercontent.com/Abyss-W4tcher/volatility3-symbols/master/banners/banners.json";
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -34,6 +39,8 @@ pub struct AutomagicResult {
     pub operating_system: OperatingSystem,
     /// Name of the module describing the kernel, if symbols were found.
     pub kernel_module: Option<String>,
+    /// Whether this kernel is supported by the engine.
+    pub kernel_supported: bool,
     /// Human-readable notes about what was tried, for diagnosing failures.
     pub notes: Vec<String>,
 }
@@ -52,6 +59,7 @@ pub fn stack_only(context: &Arc<Context>, image: &Path) -> Result<AutomagicResul
         kernel_layer: None,
         operating_system: OperatingSystem::Any,
         kernel_module: None,
+        kernel_supported: true,
         notes: vec![format!("Stacked layers: {}", stack.created.join(" -> "))],
     })
 }
@@ -66,122 +74,68 @@ pub fn run(
     image: &Path,
     finder: &SymbolFinder,
 ) -> Result<AutomagicResult> {
-    let started = std::time::Instant::now();
-    let stack = stacker::stack_image(&context.layers, image)?;
-    log::debug!("Stacking layers took {:?}", started.elapsed());
-
-    // What a previous run learned about this exact file, which saves searching
-    // the whole image again for answers that cannot have changed.
+    let mut result = stack_only(context, image)?;
+    // Keep the identity with the open layer so retry does not reopen the file.
     if let Some(identity) = image_cache::identity(image) {
         context.config.set(
             "automagic.image_identity",
             crate::framework::context::ConfigValue::Str(identity),
         );
     }
-
-    let mut notes = vec![format!(
-        "Stacked layers: {}",
-        stack.created.join(" -> ")
-    )];
-
-    let mut result = AutomagicResult {
-        physical_layer: stack.top_layer.clone(),
-        kernel_layer: None,
-        operating_system: OperatingSystem::Any,
-        kernel_module: None,
-        notes: Vec::new(),
-    };
-
-    // Try each operating system in turn. The first that recognises the image
-    // wins. A failure here is informational, not fatal.
-    //
-    // A crash dump states its own page directory base in its header, but the
-    // reference implementation does not read it: it searches for the
-    // self-referential page table like it does for any other image, and the
-    // base it settles on is usually a different one that maps the same
-    // memory. Taking the header's value would report a different base, so it
-    // is left alone.
-    let _ = stack.directory_table_base;
-
-    // An image that has been identified before says so, and its own detector
-    // goes first. The others are only tried if it no longer recognises it.
-    let known = context
-        .config
-        .get_string("automagic.image_identity")
-        .and_then(|identity| image_cache::get(&identity))
-        .map(|facts| facts.operating_system);
-
-    if known.as_deref() == Some("linux") {
-        match linux::detect(context, &stack.top_layer, finder) {
-            Ok(Some(found)) => {
-                result.operating_system = OperatingSystem::Linux;
-                result.kernel_layer = Some(found.layer_name);
-                result.kernel_module = found.module_name;
-                notes.push("Identified a Linux image".to_string());
-                result.notes = notes;
-                return Ok(result);
-            }
-            Ok(None) => notes.push("Not a Linux image after all".to_string()),
-            Err(error) => notes.push(format!("Linux detection failed: {error}")),
-        }
-    }
-
-    let started = std::time::Instant::now();
-    let windows = windows::detect(context, &stack.top_layer, finder);
-    log::debug!("Windows detection took {:?}", started.elapsed());
-    match windows {
-        Ok(Some(found)) => {
-            result.operating_system = OperatingSystem::Windows;
-            result.kernel_layer = Some(found.layer_name);
-            result.kernel_module = found.module_name;
-            notes.push("Identified a Windows image".to_string());
-            result.notes = notes;
-            return Ok(result);
-        }
-        Ok(None) => notes.push("Not a Windows image".to_string()),
-        Err(error) => notes.push(format!("Windows detection failed: {error}")),
-    }
-
-    match linux::detect(context, &stack.top_layer, finder) {
-        Ok(Some(found)) => {
-            result.operating_system = OperatingSystem::Linux;
-            result.kernel_layer = Some(found.layer_name);
-            result.kernel_module = found.module_name;
-            notes.push("Identified a Linux image".to_string());
-            result.notes = notes;
-            return Ok(result);
-        }
-        Ok(None) => notes.push("Not a Linux image".to_string()),
-        Err(error) => notes.push(format!("Linux detection failed: {error}")),
-    }
-
-    match mac::detect(context, &stack.top_layer, finder) {
-        Ok(Some(found)) => {
-            result.operating_system = OperatingSystem::Mac;
-            result.kernel_layer = Some(found.layer_name);
-            result.kernel_module = found.module_name;
-            notes.push("Identified a Mac image".to_string());
-            result.notes = notes;
-            return Ok(result);
-        }
-        Ok(None) => notes.push("Not a Mac image".to_string()),
-        Err(error) => notes.push(format!("Mac detection failed: {error}")),
-    }
-
-    notes.push(
-        "Could not identify the operating system; only physical-layer plugins will run"
-            .to_string(),
-    );
-    result.notes = notes;
+    resolve(context, finder, &mut result);
     Ok(result)
+}
+
+/// Resolve the kernel over the layers already registered in the context.
+pub(crate) fn resolve(context: &Arc<Context>, finder: &SymbolFinder, result: &mut AutomagicResult) {
+    result.notes.truncate(1);
+    let remembered = context.config.get_string("automagic.image_identity")
+        .and_then(|identity| image_cache::get(&identity));
+    let mut systems = [OperatingSystem::Windows, OperatingSystem::Linux, OperatingSystem::Mac];
+    if let Some(index) = systems.iter().position(|os| *os == result.operating_system
+        || remembered.as_ref().is_some_and(|facts| os.as_str() == facts.operating_system))
+    {
+        systems[..=index].rotate_right(1);
+    }
+    for system in systems {
+        let physical = &result.physical_layer;
+        let detected = match system {
+            OperatingSystem::Windows => windows::detect_with_layer(context, physical, finder, result.kernel_layer.as_deref()),
+            OperatingSystem::Linux => linux::detect(context, physical, finder),
+            OperatingSystem::Mac => mac::detect(context, physical, finder),
+            OperatingSystem::Any => unreachable!(),
+        };
+        match detected {
+            Ok(Some(found)) => {
+                result.operating_system = system;
+                result.kernel_layer = found.layer_name;
+                result.kernel_module = found.module_name;
+                result.kernel_supported = found.supported;
+                result.notes.push(format!("Identified a {} image", system.as_str()));
+                if let Some(note) = found.note {
+                    result.notes.push(note);
+                }
+                if result.kernel_module.is_none() && result.kernel_supported {
+                    result.notes.push("Kernel symbols are unavailable".into());
+                }
+                return;
+            }
+            Ok(None) => {},
+            Err(error) => result.notes.push(format!("{} detection failed: {error}", system.as_str())),
+        }
+    }
+    result.notes.push("Could not identify the operating system; only generic plugins are available".into());
 }
 
 /// What an OS detector found.
 pub struct DetectedOs {
-    /// The virtual layer built for the kernel.
-    pub layer_name: String,
-    /// The module registered for the kernel's symbols, if any were located.
+    /// The virtual layer built for the kernel, if paging was understood.
+    pub layer_name: Option<String>,
+    /// The module registered for the kernel symbols, if available.
     pub module_name: Option<String>,
+    /// Whether the engine can analyse this kernel once symbols are found.
+    pub supported: bool,
+    pub note: Option<String>,
 }
 
 /// Shared helper: confirm a layer looks like it holds a plausible amount of

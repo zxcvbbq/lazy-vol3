@@ -4,4 +4,4 @@ pub mod launch;
 pub mod session;
 
 pub use launch::Launch;
-pub use session::{Session, open};
+pub use session::{Session, open, reload_symbols};

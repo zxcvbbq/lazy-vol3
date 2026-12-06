@@ -12,8 +12,7 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::framework::automagic::image_cache;
-use crate::framework::automagic::remote_isf::{self, RemoteIndex};
-use crate::framework::automagic::symbol_finder::{first_known_banner, BannerIndex, FoundBanner};
+use crate::framework::automagic::symbol_finder::{resolve_banner, FoundBanner};
 use crate::framework::layers::scanners::{scan_layer_until, RegExScanner};
 use crate::framework::automagic::DetectedOs;
 use crate::framework::context::{Context, Module};
@@ -38,46 +37,6 @@ pub fn detect(
     physical_layer: &str,
     finder: &SymbolFinder,
 ) -> Result<Option<DetectedOs>> {
-    // If we have no banners, don't bother scanning. The index is built first
-    // so the scan can stop at the first banner whose symbols are actually
-    // installed, rather than reading the whole image to collect banners that
-    // will not be used.
-    let started = std::time::Instant::now();
-    let index = BannerIndex::build(finder, "linux");
-    log::debug!("Indexing symbol files took {:?}", started.elapsed());
-
-    // A public index of symbol files, when one was named. A published index
-    // carries tens of thousands of entries for distribution versions nobody
-    // has installed, so it is consulted only once a banner has been found that
-    // nothing on disk describes.
-    let remote = match crate::framework::cache::remote_url() {
-        Some(url) if !crate::framework::cache::offline() => {
-            let started = std::time::Instant::now();
-            match RemoteIndex::from_url_cached(&url) {
-                Ok(index) => {
-                    log::debug!(
-                        "Read {} remote symbol identifiers from {url} in {:?}",
-                        index.len(),
-                        started.elapsed()
-                    );
-                    Some(index)
-                }
-                Err(error) => {
-                    // An index that cannot be read is worth a line but not a
-                    // failed run: the local files may still answer.
-                    log::warn!("Could not read the remote symbol index at {url}: {error}");
-                    None
-                }
-            }
-        }
-        _ => None,
-    };
-
-    if index.is_empty() && remote.as_ref().map(RemoteIndex::is_empty).unwrap_or(true) {
-        log::debug!("No Linux symbol files are installed");
-        return Ok(None);
-    }
-
     // What was learned about this image before, if it is the same image. It is
     // checked rather than trusted: the banner has to still be at the offset it
     // was found, and the shifts have to come out the same when re-derived from
@@ -88,248 +47,210 @@ pub fn detect(
         .and_then(|identity| image_cache::get(&identity))
         .filter(|facts| facts.operating_system == "linux");
 
-    let started = std::time::Instant::now();
-    let banners = match remembered
-        .as_ref()
-        .and_then(|facts| confirm_banner(context, physical_layer, facts))
-    {
-        Some(found) => {
-            log::debug!("Banner confirmed where it was last seen");
-            vec![found]
-        }
-        None => first_known_banner(context, physical_layer, BANNER_PREFIX, |banner| {
-            index.lookup(banner).is_some()
-                || remote.as_ref().map(|remote| remote.knows(banner)).unwrap_or(false)
-        })?
-        .into_iter()
-        .collect::<Vec<_>>(),
-    };
-    log::debug!("Finding the banner took {:?}", started.elapsed());
-    if banners.is_empty() {
+    let confirmed = remembered.as_ref().and_then(|facts| confirm_banner(context, physical_layer, facts));
+    let Some(matched) = resolve_banner(context, physical_layer, finder, "linux", BANNER_PREFIX, confirmed, |_| true)? else {
         return Ok(None);
-    }
-
-    for found in &banners {
-        // A file on disk is preferred: it is already there and costs nothing.
-        // Only when nothing local describes this banner is the remote index
-        // asked, and only then is anything downloaded.
-        let location = match index.lookup(&found.banner) {
-            Some(location) => location.clone(),
-            None => {
-                let Some(remote) = remote.as_ref() else {
-                    continue;
-                };
-                let Some(urls) = remote
-                    .lookup(&found.banner)
-                    .or_else(|| remote.prefix_lookup(&found.banner))
-                else {
-                    log::info!(
-                        "The remote index does not describe '{}' either",
-                        found.banner
-                    );
-                    continue;
-                };
-                match remote_isf::download(urls, &found.banner) {
-                    Ok(location) => location,
-                    Err(error) => {
-                        log::warn!("Could not fetch symbols for '{}': {error}", found.banner);
-                        continue;
-                    }
-                }
-            }
-        };
-        log::info!(
-            "Matched banner '{}' to symbols at {}",
-            found.banner,
-            location.display()
-        );
-
-        let started = std::time::Instant::now();
-        let table_name = context.symbol_space.free_table_name("kernel_symbols");
-        let table = create_table(&table_name, location.load()?);
-        table.set_source(location.url());
-        log::debug!("Loading the symbol table took {:?}", started.elapsed());
-        let pointer_size = table.pointer_size();
-        context.add_symbol_table(table);
-
-        // The kernel is loaded at a randomised address, so the symbol
-        // addresses in the file are offset from where things actually are.
-        // Recovering that shift is what makes every later read land correctly.
-        // Upstream does not raise where it finds none, because an image may
-        // legitimately have no ASLR shift, but it does report it.
-        let started = std::time::Instant::now();
-        let confirmed = remembered.as_ref().and_then(|facts| {
-            let probe = TaskProbe::new(context, physical_layer, &table_name).ok()??;
-            let shifts = probe.examine(facts.task_offset)?;
-            // Only if the task still yields exactly what was recorded.
-            (shifts.physical == facts.physical_shift
-                && shifts.virtual_shift == facts.virtual_shift)
-                .then_some(shifts)
-        });
-        let shifts = match confirmed {
-            Some(shifts) => {
-                log::debug!("ASLR shifts confirmed from the task they were measured against");
-                Some(shifts)
-            }
-            None => find_aslr_shift(context, physical_layer, &table_name)?,
-        };
-        log::debug!("Finding the ASLR shift took {:?}", started.elapsed());
-        let Some(shifts) = shifts else {
-            log::debug!("Could not determine the ASLR shift for this image");
-            continue;
-        };
-
-        // Kernels from 4.13 renamed the top-level page table. Try each name
-        // the symbol file might use.
-        let dtb_symbol = ["init_top_pgt", "init_level4_pgt", "swapper_pg_dir"]
-            .iter()
-            .find(|name| {
-                context
-                    .symbol_space
-                    .has_symbol(&crate::framework::symbols::join_name(&table_name, name))
-            })
-            .copied();
-
-        let Some(dtb_symbol) = dtb_symbol else {
-            log::debug!("Symbol file names no top-level page table");
-            continue;
-        };
-
-        let symbol = context
-            .symbol_space
-            .get_symbol(&crate::framework::symbols::join_name(&table_name, dtb_symbol))?;
-
-        // The page table's physical address is its unshifted virtual address
-        // translated, plus the physical shift.
-        let Some(unshifted) = virtual_to_physical(symbol.address, pointer_size) else {
-            continue;
-        };
-        let dtb = unshifted.wrapping_add(shifts.physical);
-
-        // Which class the layer gets is observable, and upstream decides it by
-        // which of its two Linux stackers claims the image. Stackers are tried
-        // in ascending `stack_order`, so `LinuxIntelVMCOREINFOStacker` (34)
-        // goes before `LinuxIntelStacker` (35). A kernel that left a usable
-        // VMCOREINFO note behind is therefore claimed by the first, which
-        // builds a plain `Intel` layer, and only a kernel without one falls
-        // through to the second and its `LinuxIntel` layer. The difference is
-        // not only the name: the Linux classes carry `LinuxMixin`, which
-        // inverts PROT_NONE entries and narrows MAXPHYADDR to 46 bits.
-        //
-        // The page table address and the shifts are the ones derived from the
-        // symbols above rather than from the note, because both routes agree
-        // on them wherever the note is usable at all.
-        // Searching for the note reads a good part of the capture, so the
-        // class it decided is remembered per image and only worked out once.
-        // Only for the banner it was decided from. A record that was kept for
-        // this file but names another kernel says nothing about this one, and
-        // the rest of this module checks what it recalls rather than trusting
-        // it.
-        let remembered_class = remembered
-            .as_ref()
-            .filter(|facts| facts.banner == found.banner)
-            .map(|facts| facts.layer_class.as_str())
-            .filter(|name| !name.is_empty())
-            .and_then(crate::framework::layers::intel::config_by_name);
-        let config = match remembered_class {
-            Some(config) => {
-                log::debug!("Layer class recalled from the last run of this image");
-                config
-            }
-            None => match vmcoreinfo_layer_config(context, physical_layer, &found.banner) {
-                Some(config) => config,
-                None if pointer_size == 8 => LINUX_INTEL_32E,
-                None => LINUX_INTEL,
-            },
-        };
-        // Taken before the configuration is handed over, so the class can be
-        // written down for the next run.
-        let class_name = config.class_name;
-        let layer_name = context.layers.free_name("layer_name");
-        context.layers.add(Arc::new(IntelLayer::new(
-            &layer_name,
-            physical_layer,
-            dtb,
-            config,
-        )));
-
-        // Symbol addresses are absolute but need the virtual shift applied, so
-        // the module carries it as its load offset.
-        let module_name = "kernel".to_string();
-        context.add_module(Module::new(&module_name, &table_name, &layer_name, shifts.virtual_shift));
-
-        // What the layer was built from, which is what describing the
-        // configuration reports back.
-        context.config.set(
-            "automagic.kernel_virtual_offset",
-            crate::framework::context::ConfigValue::Int(shifts.virtual_shift as i64),
-        );
-        // The banner recorded is the one the symbol file declares, whitespace
-        // and terminator included, rather than the trimmed form the search
-        // matched on.
-        let declared = context
-            .symbol_space
-            .get_symbol(&crate::framework::symbols::join_name(&table_name, "linux_banner"))
-            .ok()
-            .and_then(|symbol| symbol.constant_data)
-            .map(|data| String::from_utf8_lossy(&data).to_string())
-            .unwrap_or_else(|| found.banner.clone());
-        context.config.set(
-            "automagic.kernel_banner",
-            crate::framework::context::ConfigValue::Str(declared),
-        );
-
-        log::info!(
-            "Linux kernel layer '{layer_name}' built with DTB {dtb:#x} from {dtb_symbol} \
-             (physical shift {:#x}, virtual shift {:#x})",
-            shifts.physical,
-            shifts.virtual_shift
-        );
-
-        // Only when there is something new to say: a run that confirmed what
-        // was already written has nothing to add.
-        let already_known = remembered.as_ref().is_some_and(|facts| {
-            facts.banner_offset == found.offset
-                && facts.task_offset == shifts.task_offset
-                && facts.physical_shift == shifts.physical
-                && facts.virtual_shift == shifts.virtual_shift
-        });
-        if let Some(identity) = context
-            .config
-            .get_string("automagic.image_identity")
-            .filter(|_| !already_known)
-        {
-            image_cache::put(
-                &identity,
-                &image_cache::ImageFacts {
-                    operating_system: "linux".to_string(),
-                    banner_offset: found.offset,
-                    banner: found.banner.clone(),
-                    symbols: location.display(),
-                    task_offset: shifts.task_offset,
-                    physical_shift: shifts.physical,
-                    virtual_shift: shifts.virtual_shift,
-                    kernel_offset: 0,
-                    dtb: 0,
-                    layer_class: class_name.to_string(),
-                },
-            );
-        }
-        return Ok(Some(DetectedOs {
-            layer_name,
-            module_name: Some(module_name),
-        }));
-    }
-
-    log::warn!(
-        "Found Linux banner(s) but none yielded a usable kernel layer. Banners seen: {}",
-        banners
-            .iter()
-            .map(|b| b.banner.as_str())
-            .collect::<Vec<&str>>()
-            .join("; ")
+    };
+    let found = matched.found;
+    let missing = |note: String| Some(DetectedOs {
+        layer_name: None,
+        module_name: None,
+        supported: true,
+        note: Some(format!("{}: {note}", found.banner)),
+    });
+    let Some((location, file)) = matched.symbols else {
+        return Ok(missing(matched.note.unwrap_or_else(|| "No matching symbol file".into())));
+    };
+    log::info!(
+        "Matched banner '{}' to symbols at {}",
+        found.banner,
+        location.display()
     );
-    Ok(None)
+
+    let started = std::time::Instant::now();
+    let table_name = context.symbol_space.free_table_name("kernel_symbols");
+    let table = create_table(&table_name, file);
+    table.set_source(location.url());
+    log::debug!("Loading the symbol table took {:?}", started.elapsed());
+    let pointer_size = table.pointer_size();
+    context.add_symbol_table(table);
+
+    // The kernel is loaded at a randomised address, so the symbol
+    // addresses in the file are offset from where things actually are.
+    // Recovering that shift is what makes every later read land correctly.
+    // Upstream does not raise where it finds none, because an image may
+    // legitimately have no ASLR shift, but it does report it.
+    let started = std::time::Instant::now();
+    let confirmed = remembered.as_ref().and_then(|facts| {
+        let probe = TaskProbe::new(context, physical_layer, &table_name).ok()??;
+        let shifts = probe.examine(facts.task_offset)?;
+        // Only if the task still yields exactly what was recorded.
+        (shifts.physical == facts.physical_shift
+            && shifts.virtual_shift == facts.virtual_shift)
+            .then_some(shifts)
+    });
+    let shifts = match confirmed {
+        Some(shifts) => {
+            log::debug!("ASLR shifts confirmed from the task they were measured against");
+            Some(shifts)
+        }
+        None => match find_aslr_shift(context, physical_layer, &table_name) {
+            Ok(shifts) => shifts,
+            Err(error) => {
+                context.symbol_space.remove(&table_name);
+                return Ok(missing(format!("Could not determine the ASLR shift: {error}")));
+            }
+        },
+    };
+    log::debug!("Finding the ASLR shift took {:?}", started.elapsed());
+    let Some(shifts) = shifts else {
+        context.symbol_space.remove(&table_name);
+        return Ok(missing("Could not determine the ASLR shift".into()));
+    };
+
+    // Kernels from 4.13 renamed the top-level page table. Try each name
+    // the symbol file might use.
+    let dtb_symbol = ["init_top_pgt", "init_level4_pgt", "swapper_pg_dir"]
+        .iter()
+        .find(|name| {
+            context
+                .symbol_space
+                .has_symbol(&crate::framework::symbols::join_name(&table_name, name))
+        })
+        .copied();
+
+    let Some(dtb_symbol) = dtb_symbol else {
+        context.symbol_space.remove(&table_name);
+        return Ok(missing("Symbol file names no top-level page table".into()));
+    };
+
+    let symbol = context
+        .symbol_space
+        .get_symbol(&crate::framework::symbols::join_name(&table_name, dtb_symbol))?;
+
+    // The page table's physical address is its unshifted virtual address
+    // translated, plus the physical shift.
+    let Some(unshifted) = virtual_to_physical(symbol.address, pointer_size) else {
+        context.symbol_space.remove(&table_name);
+        return Ok(missing("Could not locate the top-level page table".into()));
+    };
+    let dtb = unshifted.wrapping_add(shifts.physical);
+
+    // Which class the layer gets is observable, and upstream decides it by
+    // which of its two Linux stackers claims the image. Stackers are tried
+    // in ascending `stack_order`, so `LinuxIntelVMCOREINFOStacker` (34)
+    // goes before `LinuxIntelStacker` (35). A kernel that left a usable
+    // VMCOREINFO note behind is therefore claimed by the first, which
+    // builds a plain `Intel` layer, and only a kernel without one falls
+    // through to the second and its `LinuxIntel` layer. The difference is
+    // not only the name: the Linux classes carry `LinuxMixin`, which
+    // inverts PROT_NONE entries and narrows MAXPHYADDR to 46 bits.
+    //
+    // The page table address and the shifts are the ones derived from the
+    // symbols above rather than from the note, because both routes agree
+    // on them wherever the note is usable at all.
+    // Searching for the note reads a good part of the capture, so the
+    // class it decided is remembered per image and only worked out once.
+    // Only for the banner it was decided from. A record that was kept for
+    // this file but names another kernel says nothing about this one, and
+    // the rest of this module checks what it recalls rather than trusting
+    // it.
+    let remembered_class = remembered
+        .as_ref()
+        .filter(|facts| facts.banner == found.banner)
+        .map(|facts| facts.layer_class.as_str())
+        .filter(|name| !name.is_empty())
+        .and_then(crate::framework::layers::intel::config_by_name);
+    let config = match remembered_class {
+        Some(config) => {
+            log::debug!("Layer class recalled from the last run of this image");
+            config
+        }
+        None => match vmcoreinfo_layer_config(context, physical_layer, &found.banner) {
+            Some(config) => config,
+            None if pointer_size == 8 => LINUX_INTEL_32E,
+            None => LINUX_INTEL,
+        },
+    };
+    // Taken before the configuration is handed over, so the class can be
+    // written down for the next run.
+    let class_name = config.class_name;
+    let layer_name = context.layers.free_name("layer_name");
+    context.layers.add(Arc::new(IntelLayer::new(
+        &layer_name,
+        physical_layer,
+        dtb,
+        config,
+    )));
+
+    // Symbol addresses are absolute but need the virtual shift applied, so
+    // the module carries it as its load offset.
+    let module_name = "kernel".to_string();
+    context.add_module(Module::new(&module_name, &table_name, &layer_name, shifts.virtual_shift));
+
+    // What the layer was built from, which is what describing the
+    // configuration reports back.
+    context.config.set(
+        "automagic.kernel_virtual_offset",
+        crate::framework::context::ConfigValue::Int(shifts.virtual_shift as i64),
+    );
+    // The banner recorded is the one the symbol file declares, whitespace
+    // and terminator included, rather than the trimmed form the search
+    // matched on.
+    let declared = context
+        .symbol_space
+        .get_symbol(&crate::framework::symbols::join_name(&table_name, "linux_banner"))
+        .ok()
+        .and_then(|symbol| symbol.constant_data)
+        .map(|data| String::from_utf8_lossy(&data).to_string())
+        .unwrap_or_else(|| found.banner.clone());
+    context.config.set(
+        "automagic.kernel_banner",
+        crate::framework::context::ConfigValue::Str(declared),
+    );
+
+    log::info!(
+        "Linux kernel layer '{layer_name}' built with DTB {dtb:#x} from {dtb_symbol} \
+         (physical shift {:#x}, virtual shift {:#x})",
+        shifts.physical,
+        shifts.virtual_shift
+    );
+
+    // Only when there is something new to say: a run that confirmed what
+    // was already written has nothing to add.
+    let already_known = remembered.as_ref().is_some_and(|facts| {
+        facts.banner_offset == found.offset
+            && facts.task_offset == shifts.task_offset
+            && facts.physical_shift == shifts.physical
+            && facts.virtual_shift == shifts.virtual_shift
+    });
+    if let Some(identity) = context
+        .config
+        .get_string("automagic.image_identity")
+        .filter(|_| !already_known)
+    {
+        image_cache::put(
+            &identity,
+            &image_cache::ImageFacts {
+                operating_system: "linux".to_string(),
+                banner_offset: found.offset,
+                banner: found.banner.clone(),
+                symbols: location.display(),
+                task_offset: shifts.task_offset,
+                physical_shift: shifts.physical,
+                virtual_shift: shifts.virtual_shift,
+                kernel_offset: 0,
+                dtb: 0,
+                layer_class: class_name.to_string(),
+            },
+        );
+    }
+    Ok(Some(DetectedOs {
+        layer_name: Some(layer_name),
+        module_name: Some(module_name),
+        supported: true,
+        note: Some(format!("Kernel symbols: {}", location.display())),
+    }))
 }
 
 /// How far the running kernel is shifted from the addresses in its symbol file.

@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use crate::cli::{args::build_plugin_config, runner::configure_image};
-use crate::error::Result;
+use crate::error::{Result, VolatilityError};
 use crate::framework::automagic::{self, AutomagicResult};
-use crate::framework::context::{Configuration, Context};
+use crate::framework::context::{ConfigValue, Configuration, Context};
 use crate::framework::plugins::{OperatingSystem, Plugin, PluginRegistry};
 use crate::framework::renderers::TreeGrid;
 use crate::framework::symbols::intermed::SymbolFinder;
@@ -24,9 +24,8 @@ impl Session {
     /// Stack and identify the capture named by `options`.
     pub fn open(options: Launch) -> Result<Self> {
         options.validate()?;
-        crate::framework::cache::set_offline(options.offline);
-
         let context = Arc::new(Context::new());
+        context.config.set("automagic.offline", ConfigValue::Bool(options.offline));
         let mut finder = SymbolFinder::with_defaults();
         if let Some(custom) = &options.custom {
             finder.add_custom_path(custom.clone());
@@ -67,8 +66,9 @@ impl Session {
             .all()
             .iter()
             .filter(|plugin| {
-                plugin.operating_system() == self.result.operating_system
-                    || plugin.operating_system() == OperatingSystem::Any
+                plugin.operating_system() == OperatingSystem::Any
+                    || (self.result.kernel_supported
+                        && plugin.operating_system() == self.result.operating_system)
             })
             .cloned()
             .collect()
@@ -92,4 +92,21 @@ impl Session {
 /// Prepare a capture for the terminal app.
 pub fn open(options: Launch) -> Result<Session> {
     Session::open(options)
+}
+
+/// Recheck symbol sources while keeping the capture and its layers open.
+pub fn reload_symbols(session: &mut Session) -> Result<()> {
+    if session.result.kernel_module.is_some() {
+        return Ok(());
+    }
+    automagic::resolve(&session.context, &session.finder, &mut session.result);
+    if session.result.kernel_module.is_some() {
+        return Ok(());
+    }
+    let searched = session.finder.base_paths().iter()
+        .map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
+    Err(VolatilityError::Other(format!(
+        "{}. Searched: {searched}",
+        session.result.notes.iter().skip(1).cloned().collect::<Vec<_>>().join(". "),
+    )))
 }

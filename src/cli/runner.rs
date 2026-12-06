@@ -394,16 +394,17 @@ pub(crate) fn configure_image(
             RequirementKind::TranslationLayer => Some(primary),
             _ => continue,
         };
-        let architecture_ok = requirement.architectures.is_none_or(|wanted| {
-            architecture.as_deref().is_some_and(|found| wanted.contains(&found))
-        });
+        // Raw layers do not declare an architecture. Plugins can still use
+        // them when automagic has no kernel layer to offer.
+        let architecture_ok = requirement.architectures.zip(architecture.as_deref())
+            .is_none_or(|(wanted, found)| wanted.contains(&found));
         if let Some(value) = value.filter(|_| architecture_ok) {
             config.set(requirement.name, ConfigValue::Str(value.clone()));
         } else if !requirement.optional || requirement.architectures.is_some() {
             missing.push(requirement.name);
         }
     }
-    if plugin.needs_kernel() && image.kernel_module.is_none() {
+    if required != OperatingSystem::Any && plugin.needs_kernel() && image.kernel_module.is_none() {
         missing.push("kernel".to_string());
     }
     if !missing.is_empty() {

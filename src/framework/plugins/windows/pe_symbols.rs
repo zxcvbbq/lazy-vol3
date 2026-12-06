@@ -253,7 +253,7 @@ pub fn module_symbols(context: &Arc<Context>, info: &DebugInfo) -> Option<Module
         }
     }
 
-    let data = pdb::fetch(&info.name, &info.guid, info.age).ok()?;
+    let data = pdb::fetch_with_policy(&info.name, &info.guid, info.age, crate::framework::cache::offline_for(context)).ok()?;
     pdb::public_symbols(&data).ok().map(ModuleSymbols::Published)
 }
 

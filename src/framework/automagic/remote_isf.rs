@@ -15,12 +15,15 @@
 //! the Volatility Software License 1.0.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::Duration;
 
 use base64::Engine as _;
 
 use crate::error::{Result, VolatilityError};
-use crate::framework::symbols::intermed::{decompress, SymbolLocation};
+use crate::framework::symbols::intermed::{SymbolLocation, banner_of, decompress, percent_decode};
+use crate::framework::symbols::isf::IsfFile;
 
 /// The version of the format this reads. Anything else is refused rather than
 /// guessed at, which is what upstream does.
@@ -56,14 +59,21 @@ impl RemoteIndex {
     /// would spend more time on the index than on the image. An index younger
     /// than [`INDEX_CACHE_PERIOD`] is used as it stands.
     pub fn from_url_cached(url: &str) -> Result<Self> {
-        let (data, _fresh) = cached_fetch(url, "index", INDEX_CACHE_PERIOD)?;
+        Self::from_url_with_policy(url, crate::framework::cache::offline())
+    }
+
+    pub(super) fn from_url_with_policy(url: &str, offline: bool) -> Result<Self> {
+        Self::cached_at_depth(url, offline, 0)
+    }
+
+    fn cached_at_depth(url: &str, offline: bool, depth: usize) -> Result<Self> {
+        let data = cached_fetch(url, "index", INDEX_CACHE_PERIOD, offline)?;
         let mut index = Self::from_json(&data)?;
-        // The links are cached by the same rule, so a fresh index brings its
-        // links with it rather than fetching them again.
-        if let Ok(document) = serde_json::from_slice::<serde_json::Value>(&data) {
+        if depth < MAX_DEPTH {
+            let document: serde_json::Value = serde_json::from_slice(&data)?;
             if let Some(additional) = document.get("additional").and_then(|v| v.as_array()) {
                 for location in additional.iter().filter_map(|value| value.as_str()) {
-                    if let Ok(more) = Self::from_url_cached(location) {
+                    if let Ok(more) = Self::cached_at_depth(location, offline, depth + 1) {
                         for (identifier, urls) in more.entries {
                             index.entries.entry(identifier).or_insert(urls);
                         }
@@ -203,11 +213,9 @@ const INDEX_CACHE_PERIOD: std::time::Duration = std::time::Duration::from_secs(6
 
 /// Read a URL, keeping the answer on disk so the next run need not ask again.
 ///
-/// Returns the bytes and whether they came from the cache. A `file://` URL is
-/// read directly rather than copied, since it is already local. A failed
-/// fetch falls back to a stale copy when one exists, because a day-old index
-/// still describes every kernel it described yesterday.
-fn cached_fetch(url: &str, kind: &str, period: std::time::Duration) -> Result<(Vec<u8>, bool)> {
+/// Use a validated cached index while it is fresh or networking is disabled.
+/// A failed refresh falls back to the older validated copy.
+fn cached_fetch(url: &str, kind: &str, period: Duration, offline: bool) -> Result<Vec<u8>> {
     let cached = crate::framework::cache::entry(kind)
         .map(|directory| directory.join(file_name_for(url)));
 
@@ -219,29 +227,30 @@ fn cached_fetch(url: &str, kind: &str, period: std::time::Duration) -> Result<(V
                 .and_then(|modified| modified.elapsed().ok())
                 .map(|age| age < period)
                 .unwrap_or(false);
-            if fresh {
+            if fresh || offline {
                 if let Ok(data) = std::fs::read(path) {
-                    log::debug!("Using the cached copy of {url}");
-                    return Ok((data, true));
+                    if RemoteIndex::from_json(&data).is_ok() {
+                        log::debug!("Using the cached copy of {url}");
+                        return Ok(data);
+                    }
                 }
             }
         }
     }
 
-    match fetch(url) {
+    match fetch_with_policy(url, offline).and_then(|data| RemoteIndex::from_json(&data).map(|_| data)) {
         Ok(data) => {
             if let Some(path) = &cached {
-                if let Some(directory) = path.parent() {
-                    let _ = std::fs::create_dir_all(directory);
+                if let Err(error) = write_cache(path, &data) {
+                    log::debug!("Could not cache {url}: {error}");
                 }
-                let _ = std::fs::write(path, &data);
             }
-            Ok((data, false))
+            Ok(data)
         }
         Err(error) => match cached.map(std::fs::read) {
-            Some(Ok(data)) => {
+            Some(Ok(data)) if RemoteIndex::from_json(&data).is_ok() => {
                 log::debug!("{error}; using the older copy that is on disk");
-                Ok((data, true))
+                Ok(data)
             }
             _ => Err(error),
         },
@@ -249,19 +258,30 @@ fn cached_fetch(url: &str, kind: &str, period: std::time::Duration) -> Result<(V
 }
 
 /// Read a URL, whether it names a local file or somewhere on the network.
-pub fn fetch(url: &str) -> Result<Vec<u8>> {    if crate::framework::cache::offline() {
-        return Err(VolatilityError::Other(format!(
-            "Volatility 3 is offline: unable to access {url}"
-        )));
-    }
+pub fn fetch(url: &str) -> Result<Vec<u8>> {
+    fetch_with_policy(url, crate::framework::cache::offline())
+}
 
+fn fetch_with_policy(url: &str, offline: bool) -> Result<Vec<u8>> {
+    if offline {
+        return Err(VolatilityError::Offline(url.to_string()));
+    }
     if let Some(path) = url.strip_prefix("file://") {
-        let path = path.trim_start_matches('/');
+        let path = percent_decode(path);
+        #[cfg(windows)]
+        let path = path.strip_prefix('/').filter(|path| path.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(&path);
         return std::fs::read(path)
             .map_err(|error| VolatilityError::Other(format!("Could not read {url}: {error}")));
     }
+    fetch_http(url)
+}
 
+pub(crate) fn fetch_http(url: &str) -> Result<Vec<u8>> {
     let mut response = ureq::get(url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(30)))
+        .build()
         .call()
         .map_err(|error| VolatilityError::Other(format!("Could not fetch {url}: {error}")))?;
     let mut data = Vec::new();
@@ -279,63 +299,96 @@ pub fn fetch(url: &str) -> Result<Vec<u8>> {    if crate::framework::cache::offl
 /// identifier, so the next run finds it on disk without touching the network.
 /// A URL that fails is tried in turn, since a publisher may list a mirror.
 pub fn download(urls: &[String], identifier: &str) -> Result<SymbolLocation> {
-    let destination = crate::framework::cache::entry("remote-isf").ok_or_else(|| {
+    if let Some((location, _)) = cached_symbols(identifier) {
+        return Ok(location);
+    }
+    fetch_symbols(urls, identifier, crate::framework::cache::offline()).map(|(location, _)| location)
+}
+
+fn symbol_cache() -> Result<std::path::PathBuf> {
+    crate::framework::cache::entry("remote-isf").ok_or_else(|| {
         VolatilityError::Other("No cache directory is available to keep symbols in".to_string())
-    })?;
+    })
+}
 
-    let name = file_name_for(identifier);
+fn matching_isf(file: &IsfFile, identifier: &str) -> bool {
+    banner_of(file).is_some_and(|banner| banners_match(&banner, identifier))
+        || file.metadata.pdb_guid.as_ref().zip(file.metadata.pdb_age)
+            .is_some_and(|(guid, age)| format!("{guid}-{age}").eq_ignore_ascii_case(identifier))
+}
 
-    // A file fetched on an earlier run is used as it stands. The extension is
-    // part of the name, so each candidate is checked rather than assuming the
-    // one the first URL would have produced.
-    if destination.is_dir() {
+pub(super) fn banners_match(left: &str, right: &str) -> bool {
+    !left.is_empty() && !right.is_empty() && (left.starts_with(right) || right.starts_with(left))
+}
+
+pub(super) fn cached_symbols(identifier: &str) -> Option<(SymbolLocation, IsfFile)> {
+    let directory = symbol_cache().ok()?;
+    for name in [cache_key(identifier), file_name_for(identifier)] {
         for extension in [".json.xz", ".json.gz", ".json.bz2", ".json", ".xz", ".gz", ".bz2"] {
-            let path = destination.join(format!("{name}{extension}"));
+            let path = directory.join(format!("{name}{extension}"));
             if path.is_file() {
-                log::debug!("Using the symbols already fetched at {}", path.display());
-                return Ok(SymbolLocation::File(path));
+                let location = SymbolLocation::File(path);
+                if let Ok(file) = location.load() {
+                    if matching_isf(&file, identifier) {
+                        return Some((location, file));
+                    }
+                }
             }
         }
     }
+    None
+}
 
-    std::fs::create_dir_all(&destination).map_err(|error| {
-        VolatilityError::Io(format!(
-            "Could not create {}: {error}",
-            destination.display()
-        ))
-    })?;
-
-    let mut last_error = None;
+pub(super) fn fetch_symbols(
+    urls: &[String], identifier: &str, offline: bool,
+) -> Result<(SymbolLocation, IsfFile)> {
+    let destination = symbol_cache()?;
+    let name = cache_key(identifier);
+    let mut last_error = VolatilityError::Other(format!("No location was given for {identifier}"));
     for url in urls {
-        log::info!("Fetching symbols from {url}");
-        match fetch(url) {
-            Ok(data) => {
-                // The published files are usually compressed. The extension
-                // decides how they are decompressed, so the name has to keep
-                // it: the payload is stored exactly as it arrived.
-                let extension = extension_of(url);
-                let path = destination.join(format!("{name}{extension}"));
-                // A file that decompresses to nothing usable is not a symbol
-                // file, however it arrived, so it is checked before it is
-                // kept: a truncated download must not poison the cache.
-                decompress(&path, data.clone()).map_err(|error| {
-                    VolatilityError::Other(format!("{url} is not a symbol file: {error}"))
-                })?;
-                std::fs::write(&path, &data).map_err(|error| {
-                    VolatilityError::Io(format!("Could not write {}: {error}", path.display()))
-                })?;
-                return Ok(SymbolLocation::File(path));
+        let path = destination.join(format!("{name}{}", extension_of(url)));
+        let read = || -> Result<_> {
+            let data = fetch_with_policy(url, offline)?;
+            let file = IsfFile::from_slice(&decompress(&path, data.clone())?)?;
+            if !matching_isf(&file, identifier) {
+                return Err(VolatilityError::Other(format!("{url} does not contain symbols for {identifier}")));
             }
+            write_cache(&path, &data)?;
+            Ok((SymbolLocation::File(path), file))
+        };
+        match read() {
+            Ok(symbols) => return Ok(symbols),
             Err(error) => {
                 log::debug!("{error}");
-                last_error = Some(error);
+                last_error = error;
             }
         }
     }
+    Err(last_error)
+}
 
-    Err(last_error.unwrap_or_else(|| {
-        VolatilityError::Other(format!("No location was given for {identifier}"))
-    }))
+fn cache_key(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+/// Keep readers from observing partial cache entries.
+pub(crate) fn write_cache(path: &Path, data: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap();
+    std::fs::create_dir_all(parent)?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let temporary = parent.join(format!(".lazy-vol3-{}-{}-{}.tmp", std::process::id(),
+        stamp.as_nanos(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut file = std::fs::File::options().write(true).create_new(true).open(&temporary)?;
+    let written = file.write_all(data);
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&temporary, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(Into::into)
 }
 
 /// A file name that is safe to write and stable for an identifier.
