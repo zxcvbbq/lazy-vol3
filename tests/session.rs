@@ -1,3 +1,4 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{fs, process, time::SystemTime};
@@ -5,10 +6,12 @@ use std::{fs, process, time::SystemTime};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Parser;
 use lazy_vol3::app::{Launch, open};
+use lazy_vol3::error::{Result, VolatilityError};
 use lazy_vol3::framework::automagic::{symbol_finder::BannerIndex, windows};
-use lazy_vol3::framework::context::{ConfigValue, Context};
+use lazy_vol3::framework::context::{ConfigValue, Configuration, Context};
 use lazy_vol3::framework::layers::physical::BufferLayer;
-use lazy_vol3::framework::plugins::{OperatingSystem, PluginRegistry};
+use lazy_vol3::framework::plugins::{OperatingSystem, Plugin, PluginRegistry, Requirement};
+use lazy_vol3::framework::renderers::{Column, TreeGrid};
 use lazy_vol3::framework::symbols::intermed::{file_url, SymbolFinder, SymbolLocation};
 
 struct Scratch(PathBuf);
@@ -93,6 +96,69 @@ fn unknown_capture_reuses_its_physical_layer_and_exposes_generic_plugins() {
             .run(banners.as_ref(), &[("not_an_option".into(), "1".into())])
             .is_err()
     );
+}
+
+enum LeavingLayer {
+    Success,
+    Error,
+    Panic,
+}
+
+impl Plugin for LeavingLayer {
+    fn name(&self) -> &'static str {
+        "tests.leaving"
+    }
+    fn description(&self) -> &'static str {
+        "Registers temporary layers"
+    }
+    fn requirements(&self) -> Vec<Requirement> {
+        Vec::new()
+    }
+    fn columns(&self) -> Vec<Column> {
+        Vec::new()
+    }
+    fn run(&self, context: Arc<Context>, config: &Configuration) -> Result<TreeGrid> {
+        let capture = config.get_string("physical_layer").unwrap();
+        context.layers.rename(&capture, "capture_copy");
+        context
+            .layers
+            .add(Arc::new(BufferLayer::new("hive_dead", vec![0; 8])));
+        match self {
+            Self::Success => Ok(TreeGrid::new(Vec::new())),
+            Self::Error => Err(VolatilityError::Other("test plugin error".into())),
+            Self::Panic => panic!("test plugin unwind"),
+        }
+    }
+}
+
+#[test]
+fn a_run_does_not_leave_its_layers_for_the_next() {
+    let root = Scratch::new();
+    let image = root.0.join("capture.raw");
+    fs::write(&image, [0; 8192]).unwrap();
+    let session = open(Launch {
+        image,
+        custom: None,
+        offline: true,
+    })
+    .unwrap();
+    let layers = &session.context().layers;
+    let names = layers.names();
+    let physical = &session.result().physical_layer;
+    let original = layers.get(physical).unwrap();
+    let check_layers = || {
+        assert_eq!(layers.names(), names);
+        assert!(Arc::ptr_eq(&layers.get(physical).unwrap(), &original));
+    };
+
+    session.run(&LeavingLayer::Success, &[]).unwrap();
+    check_layers();
+    assert!(session.run(&LeavingLayer::Error, &[]).is_err());
+    check_layers();
+    assert!(catch_unwind(AssertUnwindSafe(|| session.run(&LeavingLayer::Panic, &[]))).is_err());
+    check_layers();
+    session.run(&LeavingLayer::Success, &[]).unwrap();
+    check_layers();
 }
 
 #[test]

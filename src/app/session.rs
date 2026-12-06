@@ -1,6 +1,6 @@
 //! One open capture, detected once and analysed as often as the user asks.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cli::{args::build_plugin_config, runner::configure_image};
 use crate::error::{Result, VolatilityError};
@@ -15,6 +15,7 @@ use super::Launch;
 /// A capture that has been stacked and identified.
 pub struct Session {
     context: Arc<Context>,
+    run_lock: Mutex<()>,
     result: AutomagicResult,
     launch: Launch,
     finder: SymbolFinder,
@@ -50,6 +51,7 @@ impl Session {
         }
         Ok(Self {
             context,
+            run_lock: Mutex::new(()),
             result,
             launch: options,
             finder,
@@ -90,15 +92,20 @@ impl Session {
     /// Run a plugin against the open capture.
     ///
     /// Each run gets its own configuration. The layer built for the kernel
-    /// keeps its name: later runs and a symbol retry depend on it.
+    /// keeps its name: later runs and a symbol retry depend on it. Layers the
+    /// run adds, such as a registry hive it opens, are removed when it ends.
     pub fn run(&self, plugin: &dyn Plugin, options: &[(String, String)]) -> Result<TreeGrid> {
         let settings = build_plugin_config(plugin, options)?;
         let config = Configuration::new();
         for (name, value) in settings {
             config.set(name, value);
         }
+        // Layer restoration runs before unlocking, even when a plugin panics.
+        let _run = self.run_lock.lock().unwrap_or_else(PoisonError::into_inner);
         configure_image(plugin, &self.context, &self.result, &config)?;
-        plugin.run(self.context.clone(), &config)
+        self.context
+            .layers
+            .with_temporary_layers(|| plugin.run(self.context.clone(), &config))
     }
 }
 

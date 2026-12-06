@@ -76,12 +76,15 @@ fn results_search_covers_multiline_unicode_and_removes_terminal_sequences() {
     grid.push(
         0,
         vec![Value::string(
-            "first\r\n\x1b]52;hidden\x07\u{009b}31mCAFÉ\x1b[0m [猫]\nlast",
+            "first\r\n\x1b]52;hidden\x07\u{009b}31mCAFÉ\x1b[0m [猫]\x1b]unfinished\nlast",
         )],
     )
     .unwrap();
     let mut results = Results::new(grid);
     results.set_query("café [猫]");
+    settle(&mut results);
+    assert_eq!(rows(&results), [0]);
+    results.set_query("[猫]\nlast");
     settle(&mut results);
     assert_eq!(rows(&results), [0]);
     results.set_query("hidden");

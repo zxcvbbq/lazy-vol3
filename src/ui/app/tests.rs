@@ -163,7 +163,7 @@ fn results_keys_reach_wide_columns_and_display_the_full_sanitized_cell() {
     );
     let mut values = vec![Value::string("common"); 6];
     values.push(Value::string(format!(
-        "First line\n\x1bPsecret\x1b\\Second line\n{}TAIL",
+        "First line\x1b]unfinished\n\x1bPsecret\x1b\\Second line\n{}TAIL",
         "x".repeat(142)
     )));
     grid.push(0, values).unwrap();

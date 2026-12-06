@@ -108,6 +108,11 @@ fn layer_dump(bytes: &[u8], missing: &[usize], width: usize) -> String {
     output
 }
 
+pub(crate) fn hex_pairs(bytes: &[u8]) -> String {
+    let pairs: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    pairs.join(" ")
+}
+
 /// Represents values which are not present for some reason.
 ///
 /// Distinguishing these matters: "we could not read the memory" is a different
@@ -252,11 +257,7 @@ impl fmt::Display for Value {
             Value::UInt(value, format) => write_number(f, false, *value, *format),
             Value::Float(value) => write!(f, "{value}"),
             Value::Str(text) => write!(f, "{text}"),
-            Value::Bytes(bytes) => {
-                // A plain byte column is shown as space-separated hex.
-                let pairs: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-                write!(f, "{}", pairs.join(" "))
-            }
+            Value::Bytes(bytes) | Value::HexPairs(bytes) => f.write_str(&hex_pairs(bytes)),
             Value::MultiTypeData(bytes) => {
                 // Shown as text when almost nothing is lost by cutting at the
                 // first NUL (a trailing terminator is fine, a field of padding
@@ -296,10 +297,6 @@ impl fmt::Display for Value {
                 } else {
                     write!(f, "{}", hex_dump(bytes, 16))
                 }
-            }
-            Value::HexPairs(bytes) => {
-                let pairs: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-                write!(f, "{}", pairs.join(" "))
             }
             Value::DateTime(when) => {
                 // Always six decimal places: upstream renders every datetime

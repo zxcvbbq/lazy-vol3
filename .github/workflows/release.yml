@@ -37,17 +37,26 @@ jobs:
             platform: windows-x86_64
     env:
       RELEASE_TAG: ${{ github.event.release.tag_name }}
+      RELEASE_SHA: ${{ github.sha }}
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ github.event.release.tag_name }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Verify release revision
         shell: bash
-        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse --verify HEAD)" = "$RELEASE_SHA"
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG"
+          # ^{commit} accepts lightweight tags and peels annotated tags.
+          test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$RELEASE_SHA"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -57,7 +66,8 @@ jobs:
           key: ${{ matrix.platform }}
 
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        # Bundle liblzma so macOS archives do not depend on a Homebrew path.
+        run: cargo build --release --locked --features xz2/static --target ${{ matrix.target }}
 
       - name: Package Linux and macOS
         if: runner.os != 'Windows'
@@ -95,4 +105,8 @@ jobs:
           shopt -s nullglob
           files=(lazy-vol3-*.tar.gz lazy-vol3-*.tar.gz.sha256 lazy-vol3-*.zip lazy-vol3-*.zip.sha256)
           test "${#files[@]}" -eq 2
-          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+          # Fetch again because the tag could have moved during the build.
+          git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch --no-tags --depth=1 origin "refs/tags/$RELEASE_TAG"
+          test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$RELEASE_SHA"
+          gh release upload --clobber -- "$RELEASE_TAG" "${files[@]}"

@@ -278,6 +278,31 @@ impl LayerContainer {
         }
     }
 
+    /// Restore the layer registrations and their order after a session run.
+    pub(crate) fn with_temporary_layers<T>(&self, run: impl FnOnce() -> T) -> T {
+        struct Restore<'a> {
+            container: &'a LayerContainer,
+            layers: HashMap<String, Arc<dyn DataLayer>>,
+            order: Vec<String>,
+        }
+
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let mut layers = self.container.layers.write().unwrap();
+                let mut order = self.container.order.write().unwrap();
+                std::mem::swap(&mut *layers, &mut self.layers);
+                std::mem::swap(&mut *order, &mut self.order);
+            }
+        }
+
+        let _restore = Restore {
+            container: self,
+            layers: self.layers.read().unwrap().clone(),
+            order: self.order.read().unwrap().clone(),
+        };
+        run()
+    }
+
     /// Add a layer, replacing any existing layer of the same name.
     pub fn add(&self, layer: Arc<dyn DataLayer>) {
         let name = layer.name().to_string();

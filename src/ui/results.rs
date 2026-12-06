@@ -10,7 +10,7 @@ use std::{
 
 use regex::RegexBuilder;
 
-use crate::framework::renderers::{TreeGrid, Value};
+use crate::framework::renderers::{TreeGrid, Value, hex_pairs};
 
 use super::worker::Job;
 
@@ -236,10 +236,20 @@ pub(super) fn value_text(value: &Value) -> Cow<'_, str> {
 }
 
 pub(super) fn preview(value: &Value) -> String {
-    let text = value_text(value);
+    const LIMIT: usize = 96;
+    let text = match value {
+        Value::Bytes(bytes) | Value::HexPairs(bytes) => {
+            // Include enough pairs to tell whether the preview needs an ellipsis.
+            let count = bytes.len().min(LIMIT / 3 + 1);
+            Cow::Owned(hex_pairs(&bytes[..count]))
+        }
+        // A dump opens with a line break, so a cell shows only an ellipsis.
+        Value::HexDump(_) | Value::MultiTypeHex(_) | Value::LayerDump { .. } => return "…".into(),
+        _ => value_text(value),
+    };
     let mut chars = clean_chars(&text);
     let mut preview = String::new();
-    for character in chars.by_ref().take(96) {
+    for character in chars.by_ref().take(LIMIT) {
         if character == '\n' {
             preview.push('…');
             return preview;
@@ -290,7 +300,8 @@ fn clean_chars(text: &str) -> impl Iterator<Item = char> + '_ {
                 while chars.next_if(|c| (' '..='?').contains(c)).is_some() {}
                 chars.next_if(|c| ('@'..='~').contains(c));
             } else {
-                while let Some(c) = chars.next() {
+                // Recover at the next line if the control string is incomplete.
+                while let Some(c) = chars.next_if(|&c| c != '\n') {
                     if matches!(c, '\u{009c}' | '\x18' | '\x1a')
                         || (sequence == ']' && c == '\x07')
                         || (c == '\x1b' && chars.next_if_eq(&'\\').is_some())
@@ -302,4 +313,23 @@ fn clean_chars(text: &str) -> impl Iterator<Item = char> + '_ {
         }
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_previews_keep_the_display_format_and_cut() {
+        let bytes = vec![0xab; 256];
+        assert_eq!(
+            preview(&Value::Bytes(bytes[..32].to_vec())),
+            "ab ".repeat(31) + "ab"
+        );
+        assert_eq!(
+            preview(&Value::HexPairs(bytes.clone())),
+            "ab ".repeat(32) + "…"
+        );
+        assert_eq!(preview(&Value::MultiTypeHex(bytes)), "…");
+    }
 }
