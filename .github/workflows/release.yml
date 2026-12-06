@@ -1,0 +1,98 @@
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform: macos-arm64
+          # Both Mac targets build on the same runner because the SDK carries
+          # both architectures.
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name }}
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Verify release revision
+        shell: bash
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Linux and macOS
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          name="lazy-vol3-${RELEASE_TAG//[^a-zA-Z0-9._-]/-}-$PLATFORM"
+          mkdir "$name"
+          cp "target/$TARGET/release/lazy-vol3" README.md LICENSE "$name/"
+          printf 'tag %s\ncommit %s\nplatform %s\ntarget %s\n' \
+            "$RELEASE_TAG" "$(git rev-parse HEAD)" "$PLATFORM" "$TARGET" > "$name/BUILD-INFO"
+          tar -czf "$name.tar.gz" "$name"
+          shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG -replace '[^a-zA-Z0-9._-]', '-'
+          $name = "lazy-vol3-$tag-$env:PLATFORM"
+          $archive = "$name.zip"
+          New-Item -ItemType Directory -Path $name | Out-Null
+          Copy-Item "target/$env:TARGET/release/lazy-vol3.exe", README.md, LICENSE $name
+          $commit = git rev-parse HEAD
+          "tag $env:RELEASE_TAG`ncommit $commit`nplatform $env:PLATFORM`ntarget $env:TARGET" |
+            Out-File -Encoding utf8 "$name/BUILD-INFO"
+          Compress-Archive -LiteralPath $name -DestinationPath $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Out-File -Encoding ascii "$archive.sha256"
+
+      - name: Attach archive and checksum
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          files=(lazy-vol3-*.tar.gz lazy-vol3-*.tar.gz.sha256 lazy-vol3-*.zip lazy-vol3-*.zip.sha256)
+          test "${#files[@]}" -eq 2
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
