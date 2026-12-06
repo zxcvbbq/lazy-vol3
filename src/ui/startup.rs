@@ -21,10 +21,15 @@ pub(super) struct Startup {
     notes: Vec<String>,
     paths: Vec<PathBuf>,
     phase: Option<OpenPhase>,
-    phases: Option<Receiver<OpenPhase>>,
+    updates: Option<Receiver<OpenUpdate>>,
     retry: bool,
     retry_error: Option<String>,
     job: Option<Job<Result<Opened>>>,
+}
+
+enum OpenUpdate {
+    Paths(Vec<PathBuf>),
+    Phase(OpenPhase),
 }
 
 pub(super) struct Opened {
@@ -41,9 +46,9 @@ impl Startup {
             has_symbols: false,
             offline: options.offline,
             notes: Vec::new(),
-            paths: options.custom.iter().cloned().collect(),
+            paths: Vec::new(),
             phase: None,
-            phases: None,
+            updates: None,
             retry: false,
             retry_error: None,
             job: None,
@@ -58,11 +63,13 @@ impl Startup {
 
     pub(super) fn open(options: Launch) -> Self {
         let mut startup = Self::new(&options);
-        let (sender, phases) = mpsc::channel();
-        startup.phases = Some(phases);
+        let (sender, updates) = mpsc::channel();
+        startup.updates = Some(updates);
         startup.job = Some(Job::start(move || {
-            let session = Session::open_with_progress(options, |phase| {
-                let _ = sender.send(phase);
+            let finder = options.symbol_finder();
+            let _ = sender.send(OpenUpdate::Paths(finder.base_paths().to_vec()));
+            let session = Session::open_with_finder(options, finder, |phase| {
+                let _ = sender.send(OpenUpdate::Phase(phase));
             })?;
             Ok(Opened {
                 session,
@@ -90,14 +97,18 @@ impl Startup {
     }
 
     pub(super) fn update(&mut self) -> bool {
-        let phase = self
-            .phases
-            .as_ref()
-            .and_then(|phases| phases.try_iter().last());
-        if phase.is_some() {
-            self.phase = phase;
+        let Some(updates) = &self.updates else {
+            return false;
+        };
+        let mut changed = false;
+        for update in updates.try_iter() {
+            match update {
+                OpenUpdate::Paths(paths) => self.paths = paths,
+                OpenUpdate::Phase(phase) => self.phase = Some(phase),
+            }
+            changed = true;
         }
-        phase.is_some()
+        changed
     }
 
     pub(super) fn poll(&mut self) -> Option<Result<Session>> {
@@ -105,7 +116,7 @@ impl Startup {
             return None;
         }
         let opened = self.job.take()?.join().and_then(|result| result);
-        self.phases = None;
+        self.updates = None;
         self.retry = false;
         Some(opened.map(|opened| {
             self.observe(&opened.session);

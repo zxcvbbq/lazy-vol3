@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 use crate::error::{Result, VolatilityError};
+use crate::framework::symbols::intermed::SymbolFinder;
 
 /// Command line for the terminal app.
 #[derive(Debug, Parser)]
@@ -25,6 +26,14 @@ pub struct Launch {
 }
 
 impl Launch {
+    pub(crate) fn symbol_finder(&self) -> SymbolFinder {
+        let mut finder = SymbolFinder::with_defaults();
+        if let Some(custom) = &self.custom {
+            finder.add_custom_path(custom.clone());
+        }
+        finder
+    }
+
     /// Check the arguments that name something on disk.
     pub fn validate(&self) -> Result<()> {
         if !self.image.is_file() {

@@ -14,9 +14,9 @@ use crossterm::{
 use ratatui::Terminal;
 use ratatui_crossterm::CrosstermBackend;
 
-use crate::Result;
 use crate::app::{Launch, Session};
 use crate::framework::plugins::{PluginRegistry, RequirementKind};
+use crate::{Result, VolatilityError};
 
 use super::{
     form,
@@ -88,6 +88,16 @@ impl App {
     fn use_session(&mut self, session: Session) {
         if self.plugins.replace(session.plugins_for(&self.registry)) {
             self.selection_changed();
+        }
+        if !self.startup.has_symbols {
+            self.details_open = true;
+            self.details_scroll = 0;
+        } else if matches!(
+            &self.result,
+            Some(RunEvent::Failed(VolatilityError::Unsatisfied(missing)))
+                if missing.iter().any(|requirement| requirement == "kernel")
+        ) {
+            self.clear_result();
         }
         self.session = Some(Arc::new(session));
     }

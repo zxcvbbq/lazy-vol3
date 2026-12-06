@@ -13,6 +13,7 @@ use crate::framework::plugins::{
     Alias, OperatingSystem, Plugin, Requirement, generic::banners::Banners, write_extracted,
 };
 use crate::framework::renderers::{Column, TreeGrid, Value};
+use crate::framework::symbols::intermed::default_symbol_paths;
 
 fn press(app: &mut App, code: KeyCode) {
     app.key(KeyEvent::new(code, KeyModifiers::NONE));
@@ -51,7 +52,7 @@ impl Plugin for WritingPlugin {
 }
 
 #[test]
-fn selection_is_locked_until_the_write_finishes_then_clears_the_grid() {
+fn review_selection_is_locked_until_the_write_finishes_then_clears_the_grid() {
     let directory = std::env::temp_dir().join(format!("lazy ui state {}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     let image = directory.join("capture.raw");
@@ -72,6 +73,7 @@ fn selection_is_locked_until_the_write_finishes_then_clears_the_grid() {
     .unwrap();
     let mut app = App::new(Startup::ready(&session), registry).unwrap();
     app.use_session(session);
+    press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('/'));
     for c in "TESTS.".chars() {
         press(&mut app, KeyCode::Char(c));
@@ -132,7 +134,7 @@ fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
 }
 
 #[test]
-fn retry_key_attaches_a_newly_available_isf_to_the_open_session() {
+fn review_retry_attaches_symbols_and_clears_the_missing_kernel_result() {
     let directory = std::env::temp_dir().join(format!("lazy-ui-retry-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     let image = directory.join("capture.raw");
@@ -164,9 +166,30 @@ fn retry_key_attaches_a_newly_available_isf_to_the_open_session() {
         .set("automagic.declared_dtb", ConfigValue::Int(0x1000));
     let context = session.context().clone();
     let mut app = App::new(Startup::ready(&session), PluginRegistry::new()).unwrap();
+    app.plugins.query = "layerwriter".into();
     app.use_session(session);
+    app.plugins.query.clear();
+    app.plugins.filter();
     assert!(!app.startup.has_symbols);
+    let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let screen: String = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect();
+    assert!(screen.contains("Image & symbols"));
+    assert!(screen.contains("Symbol search locations"));
+    press(&mut app, KeyCode::Esc);
+    assert!(!app.details_open);
 
+    app.fields[0].value = "4096".into();
+    app.output_dir = directory.clone();
+    app.result = Some(RunEvent::Failed(VolatilityError::Unsatisfied(vec![
+        "kernel".into(),
+    ])));
     fs::write(
         directory.join(format!("{}-1.json", "E9".repeat(16))),
         r#"{"symbols":{"PsActiveProcessHead":{"address":256}}}"#,
@@ -177,6 +200,16 @@ fn retry_key_attaches_a_newly_available_isf_to_the_open_session() {
     tick_until(&mut app, |app| app.session.is_some());
     assert!(app.startup.has_symbols, "{}", app.startup.details());
     assert_eq!(app.startup.os, OperatingSystem::Windows);
+    assert!(app.result.is_none());
+    assert_eq!(
+        app.plugins.selected().unwrap().name(),
+        "layerwriter.LayerWriter"
+    );
+    assert_eq!(
+        form::values(&app.fields),
+        vec![("block_size".to_owned(), "4096".to_owned())]
+    );
+    assert_eq!(app.output_dir, directory);
     assert!(Arc::ptr_eq(
         &context,
         app.session.as_ref().unwrap().context()
@@ -193,12 +226,27 @@ fn retry_key_attaches_a_newly_available_isf_to_the_open_session() {
 }
 
 #[test]
-fn loading_quit_is_immediate_and_the_stripe_adapts_on_resize() {
-    let startup = Startup::open(Launch {
+fn review_opening_shows_search_paths_and_can_quit_immediately() {
+    let custom = PathBuf::from("custom-symbols");
+    let mut startup = Startup::open(Launch {
         image: PathBuf::from("missing-lazy-ui-fixture.raw"),
-        custom: None,
+        custom: Some(custom.clone()),
         offline: true,
     });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !startup.update() {
+        assert!(
+            Instant::now() < deadline,
+            "opening did not report symbol paths"
+        );
+        std::thread::yield_now();
+    }
+    assert!(startup.is_opening());
+    let details = startup.details();
+    let paths = std::iter::once(custom).chain(default_symbol_paths());
+    for path in paths {
+        assert!(details.contains(&format!("  {}\n", path.display())));
+    }
     let mut app = App::new(startup, PluginRegistry::new()).unwrap();
     for (width, height, stripe) in [(120, 30, "│"), (60, 20, "─"), (1, 1, "")] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

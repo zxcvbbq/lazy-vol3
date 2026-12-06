@@ -81,8 +81,12 @@ impl Plugin for LayerWriter {
 
         let block_size = config
             .get_int("block_size")
-            .map(|value| value as usize)
-            .unwrap_or(DEFAULT_BLOCK_SIZE);
+            .unwrap_or(DEFAULT_BLOCK_SIZE as i64);
+        let Some(block_size) = usize::try_from(block_size).ok().filter(|size| *size > 0) else {
+            return Err(VolatilityError::Other(
+                "block_size must be a positive integer that fits this platform".into(),
+            ));
+        };
 
         // Choose the most recently added layer that isn't virtual. Check the
         // layer exists and validate the output file.
@@ -170,4 +174,44 @@ fn write_layer(
         offset += length as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framework::context::ConfigValue;
+    use crate::framework::layers::physical::BufferLayer;
+    use crate::framework::plugins::with_run_output;
+
+    #[test]
+    fn review_rejects_zero_block_size() {
+        let config = Configuration::new();
+        config.set("block_size", ConfigValue::Int(0));
+        // With no layers a regression can return, even with a zero block size.
+        let result = LayerWriter.run(Arc::new(Context::new()), &config);
+        assert!(
+            matches!(result, Err(VolatilityError::Other(message)) if message.contains("block_size"))
+        );
+    }
+
+    #[test]
+    fn review_rejects_negative_block_size_before_creating_output() {
+        let directory =
+            std::env::temp_dir().join(format!("lazy-layerwriter-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        let context = Arc::new(Context::new());
+        context
+            .layers
+            .add(Arc::new(BufferLayer::new("memory", vec![0; 16])));
+        let config = Configuration::new();
+        config.set("block_size", ConfigValue::Int(-1));
+
+        let (result, _) = with_run_output(directory.clone(), || LayerWriter.run(context, &config));
+        let empty = std::fs::read_dir(&directory).unwrap().next().is_none();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(empty, "invalid block size created output");
+        assert!(
+            matches!(result, Err(VolatilityError::Other(message)) if message.contains("block_size"))
+        );
+    }
 }

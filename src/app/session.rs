@@ -31,13 +31,18 @@ impl Session {
         options: Launch,
         progress: impl FnMut(automagic::OpenPhase),
     ) -> Result<Self> {
+        let finder = options.symbol_finder();
+        Self::open_with_finder(options, finder, progress)
+    }
+
+    pub(crate) fn open_with_finder(
+        options: Launch,
+        finder: SymbolFinder,
+        progress: impl FnMut(automagic::OpenPhase),
+    ) -> Result<Self> {
         options.validate()?;
         let context = Arc::new(Context::new());
         context.config.set("automagic.offline", ConfigValue::Bool(options.offline));
-        let mut finder = SymbolFinder::with_defaults();
-        if let Some(custom) = &options.custom {
-            finder.add_custom_path(custom.clone());
-        }
         context.set_symbol_finder(finder.clone());
         let result = automagic::run_with_progress(&context, &options.image, &finder, progress)?;
         for note in &result.notes {
