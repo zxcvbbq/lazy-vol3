@@ -52,7 +52,7 @@ impl Plugin for WritingPlugin {
 }
 
 #[test]
-fn review_selection_is_locked_until_the_write_finishes_then_clears_the_grid() {
+fn results_selection_is_locked_until_the_write_finishes_then_clears_the_grid() {
     let directory = std::env::temp_dir().join(format!("lazy ui state {}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     let image = directory.join("capture.raw");
@@ -97,16 +97,24 @@ fn review_selection_is_locked_until_the_write_finishes_then_clears_the_grid() {
     assert_eq!(app.plugins.selected().unwrap().name(), "tests.first");
     assert!(!directory.join("ui-probe.txt").exists());
     release.send(()).unwrap();
-    tick_until(&mut app, |app| app.result.is_some());
+    tick_until(&mut app, |app| {
+        app.results.grid().is_some() || app.result_error.is_some()
+    });
     assert_eq!(
         fs::read(directory.join("ui-probe.txt")).unwrap(),
         b"complete"
     );
-    assert!(matches!(&app.result, Some(RunEvent::Done(grid)) if grid.len() == 1));
-
+    assert_eq!(app.results.grid().unwrap().len(), 1);
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::Char('/'));
+    press(&mut app, KeyCode::Char('P'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.results.query(), "P");
+    press(&mut app, KeyCode::Tab);
     press(&mut app, KeyCode::Down);
     assert_eq!(app.plugins.selected().unwrap().name(), "tests.second");
-    assert!(app.result.is_none());
+    assert!(app.results.grid().is_none());
+    assert!(app.results.query().is_empty());
     assert_eq!(app.output_dir, directory);
 
     press(&mut app, KeyCode::Up);
@@ -124,6 +132,73 @@ fn review_selection_is_locked_until_the_write_finishes_then_clears_the_grid() {
     fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn results_keys_reach_wide_columns_and_display_the_full_sanitized_cell() {
+    let mut registry = PluginRegistry::new();
+    registry.add(Arc::new(Banners));
+    let mut app = App::new(
+        Startup::open(Launch {
+            image: PathBuf::from("missing-lazy-grid-fixture.raw"),
+            custom: None,
+            offline: true,
+        }),
+        registry,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while app.opening() {
+        assert!(Instant::now() < deadline, "opening did not finish");
+        if app.tick().is_err() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    app.plugins.replace(vec![Arc::new(Banners)]);
+    app.tab = Tab::Results;
+    app.focus = Focus::Body;
+    let mut grid = TreeGrid::new(
+        (0..7)
+            .map(|i| Column::string(format!("Column {i}")))
+            .collect(),
+    );
+    let mut values = vec![Value::string("common"); 6];
+    values.push(Value::string(format!(
+        "First line\n\x1bPsecret\x1b\\Second line\n{}TAIL",
+        "x".repeat(142)
+    )));
+    grid.push(0, values).unwrap();
+    app.results.replace(grid);
+    let mut terminal = Terminal::new(TestBackend::new(75, 26)).unwrap();
+    let mut screen = |app: &mut App| {
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    for _ in 0..6 {
+        press(&mut app, KeyCode::Right);
+    }
+    let table = screen(&mut app);
+    assert!(table.contains("Column 6"));
+    assert!(table.contains("First line…"));
+    assert!(!table.contains("Second line"));
+    press(&mut app, KeyCode::Enter);
+    let details = screen(&mut app);
+    assert!(details.contains("First line"));
+    assert!(details.contains("Second line"));
+    assert!(!details.contains("secret"));
+    for _ in 0..142 {
+        press(&mut app, KeyCode::Right);
+    }
+    assert!(screen(&mut app).contains("TAIL"));
+    press(&mut app, KeyCode::Esc);
+    assert!(screen(&mut app).contains("Column 6"));
+}
+
 fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done(app) {
@@ -134,7 +209,7 @@ fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
 }
 
 #[test]
-fn review_retry_attaches_symbols_and_clears_the_missing_kernel_result() {
+fn results_retry_keeps_a_live_option_edit_and_clears_the_missing_kernel_result_on_success() {
     let directory = std::env::temp_dir().join(format!("lazy-ui-retry-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
     let image = directory.join("capture.raw");
@@ -185,11 +260,23 @@ fn review_retry_attaches_symbols_and_clears_the_missing_kernel_result() {
     press(&mut app, KeyCode::Esc);
     assert!(!app.details_open);
 
-    app.fields[0].value = "4096".into();
+    press(&mut app, KeyCode::Char('r'));
+    assert!(app.session.is_none());
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    for digit in "40".chars() {
+        press(&mut app, KeyCode::Char(digit));
+    }
+    tick_until(&mut app, |app| app.session.is_some());
+    assert!(!app.details_open);
+    assert_eq!(app.draft.as_deref(), Some("40"));
+    assert!(app.startup.status().contains("retry failed"));
+    press(&mut app, KeyCode::Char('9'));
+    press(&mut app, KeyCode::Char('6'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.fields[0].value, "4096");
     app.output_dir = directory.clone();
-    app.result = Some(RunEvent::Failed(VolatilityError::Unsatisfied(vec![
-        "kernel".into(),
-    ])));
+    app.result_error = Some(VolatilityError::Unsatisfied(vec!["kernel".into()]));
     fs::write(
         directory.join(format!("{}-1.json", "E9".repeat(16))),
         r#"{"symbols":{"PsActiveProcessHead":{"address":256}}}"#,
@@ -200,7 +287,7 @@ fn review_retry_attaches_symbols_and_clears_the_missing_kernel_result() {
     tick_until(&mut app, |app| app.session.is_some());
     assert!(app.startup.has_symbols, "{}", app.startup.details());
     assert_eq!(app.startup.os, OperatingSystem::Windows);
-    assert!(app.result.is_none());
+    assert!(app.result_error.is_none());
     assert_eq!(
         app.plugins.selected().unwrap().name(),
         "layerwriter.LayerWriter"

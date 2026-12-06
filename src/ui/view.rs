@@ -1,22 +1,25 @@
 //! Render the currently selected options or a viewport over the stored grid.
 
+use std::collections::HashMap;
+
+use crossterm::event::KeyCode;
 use ratatui::{
     Frame,
     layout::{Constraint, Margin, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Paragraph, Row, Table, Wrap},
+    widgets::{Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarState, Table, Wrap},
 };
 
 use crate::framework::context::ConfigValue;
 use crate::framework::plugins::{OperatingSystem, RequirementKind};
-use crate::framework::renderers::{TreeGrid, Truncation};
+use crate::framework::renderers::Truncation;
 
 use super::{
     app::{App, Focus, Tab},
     form::FormField,
     layout::{self, top},
-    worker::RunEvent,
+    results::{Results, clean, preview, value_text},
 };
 
 const ACCENT: Color = Color::Cyan;
@@ -37,7 +40,10 @@ impl App {
         };
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(vec!["lazy-vol3  ".bold().fg(ACCENT), Span::raw(image)]),
+                Line::from(vec![
+                    "lazy-vol3  ".bold().fg(ACCENT),
+                    Span::raw(clean(&image)),
+                ]),
                 Line::from(vec![
                     Span::raw(self.startup.os_label().to_owned()),
                     "  ·  ".into(),
@@ -64,7 +70,8 @@ impl App {
         if self.details_open || self.opening() {
             let (title, details) = top(work, 1);
             frame.render_widget(Paragraph::new("Image & symbols".bold().fg(ACCENT)), title);
-            let text = self.startup.details();
+            let details_text = self.startup.details();
+            let text = clean(&details_text);
             // Scroll by logical lines so a resize never repositions the selected note.
             self.details_scroll = self
                 .details_scroll
@@ -128,12 +135,16 @@ impl App {
             "Enter save   Esc cancel   Ctrl+U clear   Ctrl+C quit"
         } else if self.searching {
             "Type to filter   ↑/↓ select   Enter finish   Ctrl+U clear"
+        } else if self.grid_view.editing {
+            "Type to search   Enter/Esc finish   Ctrl+U clear"
         } else if self.details_open {
             "↑/↓ scroll   i/Esc back   r retry symbols   q quit"
         } else if self.opening() {
             "q / Ctrl+C quit"
         } else if self.worker.is_busy() {
             "Running plugin · selection locked   q quit after run"
+        } else if self.grid_view.detail.is_some() {
+            "↑/↓ lines   ←/→ text   PgUp/PgDn page   Esc/Enter back"
         } else {
             match (self.focus, self.tab) {
                 (Focus::Plugins, _) => "/ filter plugins   ↑/↓ or j/k select   Enter options",
@@ -142,7 +153,7 @@ impl App {
                     "↑/↓ or j/k select field   Enter edit or cycle   F5/x run"
                 }
                 (Focus::Body, Tab::Results) => {
-                    "↑/↓ rows   ←/→ columns   PgUp/PgDn page   Home reset"
+                    "/ search   c scope   Enter cell   ↑/↓ rows   ←/→ columns"
                 }
             }
         };
@@ -224,9 +235,9 @@ impl App {
             );
             area = rest;
         }
-        if let Some(RunEvent::Failed(error)) = &self.result {
+        if let Some(error) = &self.result_error {
             let (message, rest) = top(area, 1);
-            frame.render_widget(Paragraph::new(error.to_string()).yellow(), message);
+            frame.render_widget(Paragraph::new(clean(&error.to_string())).yellow(), message);
             area = rest;
         }
 
@@ -283,41 +294,77 @@ impl App {
         }
     }
 
-    fn draw_results(&self, frame: &mut Frame, area: Rect) {
-        match &self.result {
-            Some(RunEvent::Done(grid)) => {
-                let state = if let Some(failure) = grid.failure() {
-                    format!("Incomplete · {failure}")
-                } else if grid.aborted() {
-                    "Plugin stopped before completion".to_string()
-                } else if grid.truncation() != Truncation::None {
-                    "Incomplete results".into()
+    fn draw_results(&mut self, frame: &mut Frame, mut area: Rect) {
+        let Some(grid) = self.results.grid() else {
+            if let Some(error) = &self.result_error {
+                frame.render_widget(
+                    Paragraph::new(clean(&error.to_string()))
+                        .yellow()
+                        .wrap(Wrap { trim: true }),
+                    area,
+                );
+            } else {
+                let message = if self.worker.is_busy() {
+                    "Running plugin…"
                 } else {
-                    format!("{} rows", grid.len())
+                    "F5 or x to run this plugin"
                 };
-                let status_rows = if self.worker.diagnostic().is_some() {
-                    2
-                } else {
-                    1
-                };
-                let (summary, table) = top(area, status_rows);
-                let mut lines = vec![Line::raw(state)];
-                if let Some(diagnostic) = self.worker.diagnostic() {
-                    lines.push(Line::raw(diagnostic).yellow());
-                }
-                frame.render_widget(Paragraph::new(lines), summary);
-                draw_grid(frame, table, grid, self.result_row, self.result_column);
+                frame.render_widget(Paragraph::new(message), area);
             }
-            Some(RunEvent::Failed(error)) => frame.render_widget(
-                Paragraph::new(error.to_string())
-                    .yellow()
-                    .wrap(Wrap { trim: true }),
-                area,
-            ),
-            None if self.worker.is_busy() => {
-                frame.render_widget(Paragraph::new("Running plugin…"), area)
-            }
-            None => frame.render_widget(Paragraph::new("F5 or x to run this plugin"), area),
+            return;
+        };
+        let state = if let Some(failure) = grid.failure() {
+            Some(format!("Incomplete · {failure}"))
+        } else if grid.aborted() {
+            Some("Plugin stopped before completion".to_string())
+        } else if grid.truncation() != Truncation::None {
+            Some("Incomplete results".into())
+        } else {
+            None
+        };
+        for message in state.as_deref().into_iter().chain(self.worker.diagnostic()) {
+            let (note, rest) = top(area, 1);
+            frame.render_widget(Paragraph::new(clean(message)).yellow(), note);
+            area = rest;
+        }
+        if let Some(detail) = &self.grid_view.detail {
+            detail.draw(frame, area, &grid.columns()[self.grid_view.column].name);
+            return;
+        }
+        let (summary, rest) = top(area, 1);
+        let scope = self
+            .results
+            .scope()
+            .map_or("All columns", |index| grid.columns()[index].name.as_str());
+        let count = if self.results.is_searching() {
+            format!("Searching… / {}", grid.len())
+        } else {
+            format!("{} / {} matches", self.results.matches(), grid.len())
+        };
+        frame.render_widget(
+            Paragraph::new(format!("{count}  ·  {}", clean(scope))),
+            summary,
+        );
+        let (search, table) = top(rest, 1);
+        let line = if self.grid_view.editing {
+            Line::raw(format!("/ {}▏", self.results.query()))
+        } else if self.results.query().is_empty() {
+            Line::raw("/ Search results")
+        } else {
+            Line::raw(format!("/ {}", self.results.query()))
+        };
+        let scroll = if self.grid_view.editing {
+            line.width().saturating_sub(usize::from(search.width))
+        } else {
+            0
+        };
+        frame.render_widget(
+            Paragraph::new(line).scroll((0, u16::try_from(scroll).unwrap_or(u16::MAX))),
+            search,
+        );
+        if !self.results.is_searching() {
+            self.grid_view
+                .draw(frame, table, &self.results, self.focus == Focus::Body);
         }
     }
 }
@@ -370,46 +417,236 @@ fn default_text(value: &ConfigValue) -> String {
     }
 }
 
-fn draw_grid(frame: &mut Frame, area: Rect, grid: &TreeGrid, top_row: usize, left_column: usize) {
-    let visible = (usize::from(area.width) / 20).max(1);
-    let columns = grid.columns().iter().skip(left_column).take(visible);
-    let count = columns.len();
-    if count == 0 {
-        return;
+#[derive(Default)]
+pub(super) struct GridView {
+    row: usize,
+    column: usize,
+    top: usize,
+    left: usize,
+    previews: HashMap<(usize, usize), String>,
+    pub(super) editing: bool,
+    pub(super) detail: Option<CellDetail>,
+}
+
+impl GridView {
+    pub(super) fn reset_rows(&mut self) {
+        self.row = 0;
+        self.top = 0;
+        self.detail = None;
     }
-    let header = Row::new(columns.map(|column| column.name.as_str()))
-        .fg(ACCENT)
-        .bold();
-    let rows = grid
-        .rows()
-        .iter()
-        .skip(top_row)
-        .take(usize::from(area.height.saturating_sub(1)))
-        .map(|row| {
-            Row::new(
-                row.values
-                    .iter()
-                    .enumerate()
-                    .skip(left_column)
-                    .take(count)
-                    .map(|(column, value)| {
-                        let text = value.to_string();
-                        let mut lines = text.lines();
-                        let first = lines.find(|line| !line.is_empty()).unwrap_or_default();
-                        let more = if lines.next().is_some() { "…" } else { "" };
-                        if column == 0 && row.depth > 0 {
-                            format!(
-                                "{}↳ {first}{more}",
-                                " ".repeat(row.depth.saturating_sub(1).min(8))
-                            )
-                        } else {
-                            format!("{first}{more}")
-                        }
-                    }),
+
+    pub(super) fn navigate(&mut self, results: &Results, key: KeyCode, vertical: isize) {
+        let Some(grid) = results.grid() else { return };
+        self.row = self
+            .row
+            .saturating_add_signed(vertical)
+            .min(results.visible_len().saturating_sub(1));
+        match key {
+            KeyCode::Left | KeyCode::Char('h') => self.column = self.column.saturating_sub(1),
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.column = (self.column + 1).min(grid.columns().len().saturating_sub(1));
+            }
+            KeyCode::Home => {
+                self.reset_rows();
+                self.column = 0;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn open_detail(&mut self, results: &Results) {
+        if self.row >= results.visible_len() || results.is_searching() {
+            return;
+        }
+        let row = &results.grid().unwrap().rows()[results.row_index(self.row)];
+        if let Some(value) = row.values.get(self.column) {
+            let text = value_text(value);
+            let text = match clean(&text) {
+                std::borrow::Cow::Owned(cleaned) => cleaned,
+                std::borrow::Cow::Borrowed(_) => text.into_owned(),
+            };
+            self.detail = Some(CellDetail::new(text));
+        }
+    }
+
+    pub(super) fn detail_key(&mut self, key: KeyCode) {
+        use KeyCode::*;
+        let detail = self.detail.as_mut().unwrap();
+        let vertical = match key {
+            Esc | Enter => {
+                self.detail = None;
+                return;
+            }
+            Up | Char('k') => -1,
+            Down | Char('j') => 1,
+            PageUp => -10,
+            PageDown => 10,
+            Left | Char('h') => {
+                detail.left = detail.left.saturating_sub(1);
+                0
+            }
+            Right | Char('l') => {
+                detail.left = (detail.left + 1).min(detail.longest.saturating_sub(1));
+                0
+            }
+            Home => {
+                detail.top = 0;
+                detail.left = 0;
+                0
+            }
+            _ => 0,
+        };
+        detail.top = detail
+            .top
+            .saturating_add_signed(vertical)
+            .min(detail.starts.len() - 1);
+    }
+
+    fn draw(&mut self, frame: &mut Frame, mut area: Rect, results: &Results, focused: bool) {
+        let grid = results.grid().unwrap();
+        let total = results.visible_len();
+        let height = usize::from(area.height.saturating_sub(1));
+        let scroll = (total > height && area.width > 1).then(|| {
+            area.width -= 1;
+            Rect::new(
+                area.right(),
+                area.y.saturating_add(1),
+                1,
+                area.height.saturating_sub(1),
             )
         });
-    frame.render_widget(
-        Table::new(rows, vec![Constraint::Fill(1); count]).header(header),
-        area,
-    );
+        let width = (usize::from(area.width) / 20).max(1);
+        follow(&mut self.left, self.column, width, grid.columns().len());
+        follow(&mut self.top, self.row, height, total);
+        let columns = self.left..(self.left + width).min(grid.columns().len());
+        if area.is_empty() {
+            return;
+        }
+        let visible: Vec<_> = results.visible_rows().skip(self.top).take(height).collect();
+        self.previews.retain(|&(row, column), _| {
+            columns.contains(&column) && visible.binary_search(&row).is_ok()
+        });
+        for &row in &visible {
+            let row_data = &grid.rows()[row];
+            for column in columns.clone() {
+                self.previews.entry((row, column)).or_insert_with(|| {
+                    let text = preview(&row_data.values[column]);
+                    if column == 0 && row_data.depth > 0 {
+                        format!(
+                            "{}↳ {text}",
+                            " ".repeat(row_data.depth.saturating_sub(1).min(8))
+                        )
+                    } else {
+                        text
+                    }
+                });
+            }
+        }
+        let header = Row::new(columns.clone().map(|column| {
+            let cell = Cell::new(clean(&grid.columns()[column].name));
+            if column == self.column {
+                cell.underlined()
+            } else {
+                cell
+            }
+        }))
+        .fg(ACCENT)
+        .bold();
+        let rows = visible.iter().enumerate().map(|(offset, &row)| {
+            let cells = columns
+                .clone()
+                .map(|column| self.previews[&(row, column)].as_str());
+            let rendered = Row::new(cells);
+            if self.top + offset == self.row {
+                rendered.style(selected(focused))
+            } else {
+                rendered
+            }
+        });
+        if !columns.is_empty() {
+            frame.render_widget(
+                Table::new(rows, vec![Constraint::Fill(1); columns.len()]).header(header),
+                area,
+            );
+        }
+        if total == 0 {
+            let (_, body) = top(area, 1);
+            let message = if grid.is_empty() {
+                "No rows"
+            } else {
+                "No matches"
+            };
+            frame.render_widget(Paragraph::new(message), body);
+        }
+        if let Some(bar) = scroll {
+            let mut state = ScrollbarState::new(total)
+                .position(self.row)
+                .viewport_content_length(height);
+            frame.render_stateful_widget(Scrollbar::default(), bar, &mut state);
+        }
+    }
+}
+
+pub(super) struct CellDetail {
+    text: String,
+    starts: Vec<usize>,
+    longest: usize,
+    top: usize,
+    left: usize,
+}
+
+impl CellDetail {
+    fn new(text: String) -> Self {
+        let starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(index, _)| index + 1))
+            .collect();
+        let longest = text
+            .split('\n')
+            .map(|line| Span::raw(line).styled_graphemes(Style::default()).count())
+            .max()
+            .unwrap_or(0);
+        Self {
+            text,
+            starts,
+            longest,
+            top: 0,
+            left: 0,
+        }
+    }
+
+    fn draw(&self, frame: &mut Frame, area: Rect, column: &str) {
+        let (header, body) = top(area, 1);
+        frame.render_widget(
+            Paragraph::new(format!("{} · Cell value", clean(column)))
+                .bold()
+                .fg(ACCENT),
+            header,
+        );
+        let lines = self
+            .starts
+            .iter()
+            .enumerate()
+            .skip(self.top)
+            .take(usize::from(body.height))
+            .map(|(index, &start)| {
+                let end = self
+                    .starts
+                    .get(index + 1)
+                    .map_or(self.text.len(), |next| next - 1);
+                let text = &self.text[start..end];
+                let span = Span::raw(text);
+                let mut graphemes = span.styled_graphemes(Style::default());
+                let start = graphemes
+                    .by_ref()
+                    .take(self.left)
+                    .map(|g| g.symbol.len())
+                    .sum::<usize>();
+                let length = graphemes
+                    .take(usize::from(body.width))
+                    .map(|g| g.symbol.len())
+                    .sum::<usize>();
+                Line::raw(&text[start..start + length])
+            });
+        frame.render_widget(Paragraph::new(lines.collect::<Vec<_>>()), body);
+    }
 }

@@ -3,6 +3,7 @@
 pub mod app;
 pub mod form;
 pub mod layout;
+pub mod results;
 pub mod worker;
 
 mod plugin_list;

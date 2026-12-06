@@ -21,7 +21,9 @@ use crate::{Result, VolatilityError};
 use super::{
     form,
     plugin_list::PluginList,
+    results::Results,
     startup::Startup,
+    view::GridView,
     worker::{RunEvent, RunRequest, Worker},
 };
 
@@ -54,9 +56,9 @@ pub(super) struct App {
     pub(super) option_offset: usize,
     pub(super) draft: Option<String>,
     pub(super) worker: Worker,
-    pub(super) result: Option<RunEvent>,
-    pub(super) result_row: usize,
-    pub(super) result_column: usize,
+    pub(super) results: Results,
+    pub(super) result_error: Option<VolatilityError>,
+    pub(super) grid_view: GridView,
     pub(super) quit_requested: bool,
 }
 
@@ -78,9 +80,9 @@ impl App {
             option_offset: 0,
             draft: None,
             worker: Worker::default(),
-            result: None,
-            result_row: 0,
-            result_column: 0,
+            results: Results::default(),
+            result_error: None,
+            grid_view: GridView::default(),
             quit_requested: false,
         })
     }
@@ -90,11 +92,13 @@ impl App {
             self.selection_changed();
         }
         if !self.startup.has_symbols {
-            self.details_open = true;
-            self.details_scroll = 0;
+            if !self.editing_text() {
+                self.details_open = true;
+                self.details_scroll = 0;
+            }
         } else if matches!(
-            &self.result,
-            Some(RunEvent::Failed(VolatilityError::Unsatisfied(missing)))
+            &self.result_error,
+            Some(VolatilityError::Unsatisfied(missing))
                 if missing.iter().any(|requirement| requirement == "kernel")
         ) {
             self.clear_result();
@@ -110,13 +114,18 @@ impl App {
             .unwrap_or_default();
         self.option = 0;
         self.option_offset = 0;
+        self.draft = None;
         self.clear_result();
     }
 
     fn clear_result(&mut self) {
-        self.result = None;
-        self.result_row = 0;
-        self.result_column = 0;
+        self.results.clear();
+        self.result_error = None;
+        self.grid_view = GridView::default();
+    }
+
+    fn editing_text(&self) -> bool {
+        self.searching || self.draft.is_some() || self.grid_view.editing
     }
 
     fn start_run(&mut self) {
@@ -156,7 +165,17 @@ impl App {
             redraw = true;
         }
         if let Some(result) = self.worker.poll() {
-            self.result = Some(result);
+            match result {
+                RunEvent::Done(grid) => {
+                    self.results.replace(grid);
+                    self.grid_view = GridView::default();
+                }
+                RunEvent::Failed(error) => self.result_error = Some(error),
+            }
+            redraw = true;
+        }
+        if self.results.poll() {
+            self.grid_view.reset_rows();
             redraw = true;
         }
         Ok(redraw)
@@ -170,7 +189,7 @@ impl App {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if (ctrl && matches!(key.code, Char('c' | 'C')))
-            || (key.code == Char('q') && !self.searching && self.draft.is_none())
+            || (key.code == Char('q') && !self.editing_text())
         {
             self.quit_requested = true;
         }
@@ -205,6 +224,21 @@ impl App {
             }
             return;
         }
+        if self.grid_view.editing {
+            match key.code {
+                Enter | Esc | Tab => self.grid_view.editing = false,
+                _ => {
+                    let mut query = self.results.query().to_owned();
+                    edit(&mut query, key);
+                    if query != self.results.query() {
+                        self.results.set_query(query);
+                        self.grid_view.reset_rows();
+                    }
+                }
+            }
+            return;
+        }
+        let result_focus = self.focus == Focus::Body && self.tab == self::Tab::Results;
         match key.code {
             Char('i') | Esc if self.details_open => self.details_open = false,
             Char('i') => {
@@ -218,6 +252,19 @@ impl App {
                 Home => self.details_scroll = 0,
                 _ => {}
             },
+            _ if self.grid_view.detail.is_some() => self.grid_view.detail_key(key.code),
+            Char('/') if result_focus && self.results.grid().is_some() => {
+                self.grid_view.editing = true;
+            }
+            Char('c') if result_focus => {
+                if let Some(grid) = self.results.grid() {
+                    let next = self.results.scope().map_or(0, |column| column + 1);
+                    self.results
+                        .set_scope((next < grid.columns().len()).then_some(next));
+                    self.grid_view.reset_rows();
+                }
+            }
+            Enter if result_focus => self.grid_view.open_detail(&self.results),
             Char('/') if !self.worker.is_busy() && !self.opening() => {
                 self.focus = Focus::Plugins;
                 self.searching = true;
@@ -273,28 +320,7 @@ impl App {
                     .saturating_add_signed(vertical)
                     .min(self.fields.len());
             }
-            Focus::Body => {
-                if let Some(RunEvent::Done(grid)) = &self.result {
-                    self.result_row = self
-                        .result_row
-                        .saturating_add_signed(vertical)
-                        .min(grid.len().saturating_sub(1));
-                    match key {
-                        Left | Char('h') => {
-                            self.result_column = self.result_column.saturating_sub(1)
-                        }
-                        Right | Char('l') => {
-                            self.result_column =
-                                (self.result_column + 1).min(grid.columns().len().saturating_sub(1))
-                        }
-                        Home => {
-                            self.result_row = 0;
-                            self.result_column = 0;
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            Focus::Body => self.grid_view.navigate(&self.results, key, vertical),
             _ => {}
         }
     }
