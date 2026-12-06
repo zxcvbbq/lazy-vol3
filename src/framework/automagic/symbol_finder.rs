@@ -274,7 +274,7 @@ impl BannerIndex {
     /// tentatively identified.
     pub fn build(finder: &SymbolFinder, sub_path: &str) -> Self {
         let mut entries = HashMap::new();
-        for (identifier, location) in finder.list(sub_path) {
+        for (identifier, location) in finder.list_candidates(sub_path) {
             match location.banner() {
                 Some(banner) => {
                     entries.entry(banner).or_insert(location);

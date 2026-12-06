@@ -1,12 +1,15 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::{fs, process, time::SystemTime};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Parser;
 use lazy_vol3::app::{Launch, open};
-use lazy_vol3::framework::automagic::symbol_finder::BannerIndex;
+use lazy_vol3::framework::automagic::{symbol_finder::BannerIndex, windows};
+use lazy_vol3::framework::context::{ConfigValue, Context};
+use lazy_vol3::framework::layers::physical::BufferLayer;
 use lazy_vol3::framework::plugins::{OperatingSystem, PluginRegistry};
-use lazy_vol3::framework::symbols::intermed::{SymbolFinder, SymbolLocation};
+use lazy_vol3::framework::symbols::intermed::{file_url, SymbolFinder, SymbolLocation};
 
 struct Scratch(PathBuf);
 
@@ -151,4 +154,65 @@ fn loose_custom_isf_wins_over_a_differently_named_banner_and_named_pdb() {
             .iter()
             .any(|(_, location)| location == &SymbolLocation::File(wanted.clone()))
     );
+}
+
+#[test]
+fn same_isf_filename_can_describe_different_kernel_banners() {
+    let root = Scratch::new();
+    let custom = root.0.join("custom");
+    let defaults = root.0.join("defaults");
+    fs::create_dir(&custom).unwrap();
+    fs::create_dir_all(defaults.join("linux")).unwrap();
+    let mut finder = SymbolFinder::new(vec![defaults.clone()]);
+    finder.add_custom_path(custom.clone());
+    let custom_banner = "Linux version 9.31.46-lazy-custom";
+    let default_banner = "Linux version 9.31.46-lazy-default";
+    let custom_isf = custom.join("vmlinux.json");
+    let default_isf = defaults.join("linux/vmlinux.json");
+    for (path, banner) in [(&custom_isf, custom_banner), (&default_isf, default_banner)] {
+        let isf = serde_json::json!({"symbols": {"linux_banner": {
+            "address": 0, "constant_data": STANDARD.encode(banner)
+        }}});
+        fs::write(path, isf.to_string()).unwrap();
+    }
+    let index = BannerIndex::build(&finder, "linux");
+    assert_eq!(index.lookup(custom_banner), Some(&SymbolLocation::File(custom_isf)));
+    assert_eq!(index.lookup(default_banner), Some(&SymbolLocation::File(default_isf)));
+}
+
+#[test]
+fn windows_uses_default_isf_when_custom_candidate_is_unreadable() {
+    let root = Scratch::new();
+    let custom = root.0.join("custom");
+    let defaults = root.0.join("defaults");
+    let directory = defaults.join("windows/ntkrnlmp.pdb");
+    fs::create_dir(&custom).unwrap();
+    fs::create_dir_all(&directory).unwrap();
+    let filename = "00000000000000000000000000000000-1.json";
+    fs::write(custom.join(filename), "invalid JSON").unwrap();
+    let wanted = directory.join(filename);
+    fs::write(&wanted, r#"{"symbols":{"PsActiveProcessHead":{"address":256}}}"#).unwrap();
+    let mut finder = SymbolFinder::new(vec![defaults]);
+    finder.add_custom_path(custom);
+
+    let context = Arc::new(Context::new());
+    let mut memory = vec![0u8; 0x5000];
+    // x86 page directory with the expected self-reference and a mapping from
+    // the fixed kernel address 0x80003000 to the synthetic PE at 0x3000.
+    memory[0x1000..0x1004].copy_from_slice(&0x83u32.to_le_bytes()); // x86 large-page entry
+    memory[0x1c00..0x1c04].copy_from_slice(&0x1001u32.to_le_bytes());
+    memory[0x1800..0x1804].copy_from_slice(&0x2003u32.to_le_bytes());
+    memory[0x200c..0x2010].copy_from_slice(&0x3003u32.to_le_bytes());
+    memory[0x3000..0x3002].copy_from_slice(b"MZ");
+    memory[0x3100..0x3104].copy_from_slice(b"RSDS");
+    memory[0x3114..0x3118].copy_from_slice(&1u32.to_le_bytes());
+    memory[0x3118..0x3125].copy_from_slice(b"ntkrnlmp.pdb\0");
+    context.layers.add(Arc::new(BufferLayer::new("physical", memory)));
+    context.config.set("automagic.declared_dtb", ConfigValue::Int(0x1000));
+    context.config.set("automagic.offline", ConfigValue::Bool(true));
+    let detected = windows::detect(&context, "physical", &finder).unwrap().unwrap();
+    let module_name = detected.module_name.unwrap_or_else(|| panic!("{:?}", detected.note));
+    let module = context.module(&module_name).unwrap();
+    let table = context.symbol_space.table(&module.symbol_table_name).unwrap();
+    assert_eq!(table.source(), Some(file_url(&wanted)));
 }

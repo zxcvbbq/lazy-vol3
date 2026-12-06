@@ -97,34 +97,52 @@ pub(crate) fn resolve(context: &Arc<Context>, finder: &SymbolFinder, result: &mu
     {
         systems[..=index].rotate_right(1);
     }
+    let mut selected: Option<(OperatingSystem, DetectedOs)> = None;
     for system in systems {
         let physical = &result.physical_layer;
         let detected = match system {
-            OperatingSystem::Windows => windows::detect_with_layer(context, physical, finder, result.kernel_layer.as_deref()),
+            OperatingSystem::Windows => {
+                let existing = result.kernel_layer.as_deref()
+                    .filter(|_| result.operating_system == OperatingSystem::Windows);
+                windows::detect_with_layer(context, physical, finder, existing)
+            }
             OperatingSystem::Linux => linux::detect(context, physical, finder),
             OperatingSystem::Mac => mac::detect(context, physical, finder),
             OperatingSystem::Any => unreachable!(),
         };
         match detected {
+            Ok(Some(found)) if found.module_name.is_some() => {
+                if let Some(layer) = selected.and_then(|(_, tentative)| tentative.layer_name) {
+                    context.layers.remove(&layer);
+                }
+                selected = Some((system, found));
+                break;
+            }
+            Ok(Some(found)) if selected.is_none() => selected = Some((system, found)),
             Ok(Some(found)) => {
-                result.operating_system = system;
-                result.kernel_layer = found.layer_name;
-                result.kernel_module = found.module_name;
-                result.kernel_supported = found.supported;
-                result.notes.push(format!("Identified a {} image", system.as_str()));
-                if let Some(note) = found.note {
-                    result.notes.push(note);
+                if let Some(layer) = found.layer_name {
+                    context.layers.remove(&layer);
                 }
-                if result.kernel_module.is_none() && result.kernel_supported {
-                    result.notes.push("Kernel symbols are unavailable".into());
-                }
-                return;
             }
             Ok(None) => {},
             Err(error) => result.notes.push(format!("{} detection failed: {error}", system.as_str())),
         }
     }
-    result.notes.push("Could not identify the operating system; only generic plugins are available".into());
+    let Some((system, found)) = selected else {
+        result.notes.push("Could not identify the operating system; only generic plugins are available".into());
+        return;
+    };
+    result.operating_system = system;
+    result.kernel_layer = found.layer_name;
+    result.kernel_module = found.module_name;
+    result.kernel_supported = found.supported;
+    result.notes.push(format!("Identified a {} image", system.as_str()));
+    if let Some(note) = found.note {
+        result.notes.push(note);
+    }
+    if result.kernel_module.is_none() && result.kernel_supported {
+        result.notes.push("Kernel symbols are unavailable".into());
+    }
 }
 
 /// What an OS detector found.

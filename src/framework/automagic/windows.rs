@@ -497,7 +497,7 @@ pub(super) fn detect_with_layer(
     let directory = found.candidate.symbol_directory();
     let cached = cached_isf_path(&found.candidate).ok().filter(|path| path.is_file())
         .map(crate::framework::symbols::intermed::SymbolLocation::File);
-    let local = finder.find(&directory, &identity).into_iter().chain(cached)
+    let local = finder.candidates(&directory, &identity).chain(cached)
         .find_map(|location| match location.load() {
             Ok(file) => Some((location, file)),
             Err(error) => {

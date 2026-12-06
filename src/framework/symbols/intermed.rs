@@ -326,34 +326,36 @@ impl SymbolFinder {
     /// The user symbol directory is checked first, then the framework's own
     /// library, to allow for overloading.
     pub fn find(&self, sub_path: &str, filename: &str) -> Option<SymbolLocation> {
-        if let Some(found) = self.find_on_disk(sub_path, filename) {
-            return Some(found);
-        }
-        // Nothing on disk, so the copy built into the binary is used. This is
-        // what makes the small framework tables work without anything being
-        // installed alongside.
+        self.candidates(sub_path, filename).next()
+    }
+
+    /// Search in precedence order so callers can skip unreadable matches.
+    pub(crate) fn candidates<'a>(
+        &'a self,
+        sub_path: &str,
+        filename: &'a str,
+    ) -> impl Iterator<Item = SymbolLocation> + 'a {
         let name = format!("{sub_path}/{filename}.json");
-        bundled(&name).map(|_| SymbolLocation::Bundled { name })
+        self.directories(sub_path)
+            .flat_map(move |directory| {
+                let path = directory.clone();
+                let files = ISF_EXTENSIONS.iter().filter_map(move |extension| {
+                    let candidate = path.join(format!("{filename}{extension}"));
+                    candidate.is_file().then_some(SymbolLocation::File(candidate))
+                });
+                let archives = std::iter::once_with(move || Self::search_archives(&directory, filename)).flatten();
+                files.chain(archives)
+            })
+            .chain(std::iter::once_with(move || {
+                bundled(&name).map(|_| SymbolLocation::Bundled { name })
+            }).flatten())
     }
 
-    /// The same search, over the directories only.
-    fn find_on_disk(&self, sub_path: &str, filename: &str) -> Option<SymbolLocation> {
-        for directory in self.directories(sub_path) {
-            for extension in ISF_EXTENSIONS {
-                let candidate = directory.join(format!("{filename}{extension}"));
-                if candidate.is_file() {
-                    return Some(SymbolLocation::File(candidate));
-                }
-            }
-            if let Some(found) = self.search_archives(&directory, filename) {
-                return Some(found);
-            }
-        }
-        None
-    }
-
-    fn search_archives(&self, directory: &Path, filename: &str) -> Option<SymbolLocation> {
-        let entries = std::fs::read_dir(directory).ok()?;
+    fn search_archives(directory: &Path, filename: &str) -> Vec<SymbolLocation> {
+        let mut matches = Vec::new();
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return matches;
+        };
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("zip") {
@@ -375,24 +377,30 @@ impl SymbolFinder {
                 // always "/", so the path is matched that way regardless of
                 // platform. By ending with an extension (and therefore, not /),
                 // we should not return any directories.
-                let matches = ISF_EXTENSIONS.iter().any(|extension| {
+                if ISF_EXTENSIONS.iter().any(|extension| {
                     name.ends_with(&format!("{filename}{extension}"))
-                });
-                if matches {
-                    return Some(SymbolLocation::ZipEntry {
+                }) {
+                    matches.push(SymbolLocation::ZipEntry {
                         archive: path.clone(),
                         entry: name,
                     });
                 }
             }
         }
-        None
+        matches
     }
 
     /// Every symbol file available under `sub_path`, as `(identifier, location)`.
     pub fn list(&self, sub_path: &str) -> Vec<(String, SymbolLocation)> {
-        let mut found = Vec::new();
+        let mut found = self.list_candidates(sub_path);
         let mut seen = std::collections::HashSet::new();
+        found.retain(|(identifier, _)| seen.insert(identifier.clone()));
+        found
+    }
+
+    /// A banner index compares file contents even when filenames are the same.
+    pub(crate) fn list_candidates(&self, sub_path: &str) -> Vec<(String, SymbolLocation)> {
+        let mut found = Vec::new();
         for directory in self.directories(sub_path) {
             let Ok(entries) = std::fs::read_dir(&directory) else {
                 continue;
@@ -407,7 +415,6 @@ impl SymbolFinder {
                     .iter()
                     .find_map(|ext| name.strip_suffix(ext))
                     .filter(|_| path.is_file())
-                    .filter(|identifier| seen.insert((*identifier).to_string()))
                 {
                     found.push((identifier.to_string(), SymbolLocation::File(path)));
                 }
