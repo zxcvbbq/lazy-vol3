@@ -465,12 +465,17 @@ fn table_layout_joins_borders_and_keeps_options_visible_on_resize() {
         let screen = rows.join("\n");
         assert!(screen.contains("Output directory"), "{screen}");
         if width == 31 {
-            assert!(rows[0].starts_with("Capture  capture.raw"), "{screen}");
+            assert!(rows[0].starts_with("lazy-vol3  capture.raw"), "{screen}");
+            assert!(rows[1].contains("Symbols"), "{screen}");
             assert!(screen.contains("Tab focus"), "{screen}");
             continue;
         }
         assert!(rows[0].starts_with("┌ lazy-vol3 "), "{screen}");
-        assert!(rows[1].contains("capture.raw │"), "{screen}");
+        assert!(rows[1].starts_with("│Capture  cap"), "{screen}");
+        assert!(rows[1].contains("│ Symbols "), "{screen}");
+        if width >= 60 {
+            assert!(rows[1].contains("capture.raw │"), "{screen}");
+        }
         assert!(
             rows[2].starts_with('├') && rows[2].ends_with('┤'),
             "{screen}"

@@ -40,15 +40,9 @@ impl App {
         } else {
             Color::Yellow
         };
-        let separator = if areas.framed { " │ " } else { "   ·   " };
-        let capture = Line::from(vec![
-            "Capture  ".bold().fg(ACCENT),
-            Span::raw(clean(&image)),
-            separator.fg(ACCENT),
-            Span::raw(self.startup.os_label()),
-            separator.fg(ACCENT),
-            self.startup.status().fg(status_color),
-        ]);
+        let image = Span::raw(clean(&image));
+        let os = Span::raw(self.startup.os_label());
+        let status = self.startup.status().fg(status_color);
         let tips = "Tab focus   F5/x run   i image   r retry symbols   q quit";
         let side_by_side = areas.plugins.x < areas.work.x;
         if areas.framed {
@@ -59,7 +53,29 @@ impl App {
                     .border_style(Style::new().fg(ACCENT)),
                 frame.area(),
             );
-            frame.render_widget(Paragraph::new(capture), areas.header);
+            let capture = Line::from(vec!["Capture  ".bold().fg(ACCENT), image]);
+            let separator = " │ ".fg(ACCENT);
+            let available = usize::from(areas.header.width);
+            let status_room = available.saturating_sub(12 + separator.width());
+            let mut status_spans = vec![separator.clone()];
+            if os.width() + separator.width() + status.width() <= status_room {
+                status_spans.extend([os, separator.clone()]);
+            }
+            status_spans.push(status);
+            let status = Line::from(status_spans);
+            let reserved = status.width().min(status_room + separator.width());
+            let capture_width = capture.width().min(available - reserved) as u16;
+            let capture_area = Rect {
+                width: capture_width,
+                ..areas.header
+            };
+            let status_area = Rect {
+                x: capture_area.right(),
+                width: areas.header.width - capture_width,
+                ..areas.header
+            };
+            frame.render_widget(Paragraph::new(capture), capture_area);
+            frame.render_widget(Paragraph::new(status), status_area);
             draw_rule(
                 frame,
                 areas.header_rule,
@@ -67,9 +83,14 @@ impl App {
                 side_by_side.then_some((areas.divider.x, "┬")),
             );
         } else {
-            let (capture_area, tips_area) = top(areas.header, 2);
-            frame.render_widget(Paragraph::new(capture), capture_area);
-            frame.render_widget(Paragraph::new(tips), tips_area);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec!["lazy-vol3  ".bold().fg(ACCENT), image]),
+                    Line::from(vec![os, "  ·  ".into(), status]),
+                    Line::raw(tips),
+                ]),
+                areas.header,
+            );
         }
 
         if areas.framed && !side_by_side {
