@@ -3449,12 +3449,21 @@ pub fn taint_letters(
 ) -> String {
     if let Ok(flags) = context.object_from_symbol(kernel, "taint_flags", Some("taint_flag")) {
         if let Ok(size) = context.symbol_space.size_of(&flags.template()) {
+            let max_flags = u64::from(u64::BITS);
+            let count = context
+                .object_from_symbol(kernel, "taint_flags", None)
+                .ok()
+                .and_then(|array| array.count().ok())
+                // The ISF parser uses zero for an omitted array count.
+                .filter(|&count| count != 0)
+                .unwrap_or(max_flags)
+                .min(max_flags);
             let mut letters = String::new();
-            for bit in 0..64u32 {
+            for bit in 0..count {
                 let Ok(flag) = context.object(
                     &kernel.qualified("taint_flag"),
                     &kernel.layer_name,
-                    flags.offset() + bit as u64 * size,
+                    flags.offset() + bit * size,
                 ) else {
                     break;
                 };
@@ -3559,7 +3568,12 @@ mod taint_tests {
     use crate::framework::symbols::{intermed::create_table, isf::IsfFile};
     use serde_json::json;
 
-    fn kernel_taint_letters(embedded: Option<bool>, taints: u64, is_module: bool) -> String {
+    fn kernel_taint_letters(
+        embedded: Option<bool>,
+        symbol_type: Option<serde_json::Value>,
+        taints: u64,
+        is_module: bool,
+    ) -> String {
         let mut isf = json!({"metadata": {"format": "6.2.0"}});
         let mut bytes = Vec::new();
         if let Some(has_module) = embedded {
@@ -3569,12 +3583,15 @@ mod taint_tests {
                 fields["module"] = byte(2);
                 bytes.extend_from_slice(b"PG\x01FW\x00O \x01");
             } else {
-                bytes.extend_from_slice(b"PGFWO ");
+                // These trailing bytes would contribute `Z` if read as a fourth flag.
+                bytes.extend_from_slice(b"PGFWO XZ");
             }
             isf["user_types"] = json!({"taint_flag": {"kind": "struct", "size": if has_module { 3 } else { 2 }, "fields": fields}});
-            isf["symbols"] = json!({"taint_flags": {"address": 0, "type": {
-                "kind": "array", "count": 3, "subtype": {"kind": "struct", "name": "taint_flag"}
-            }}});
+            let mut symbol = json!({"address": 0});
+            if let Some(symbol_type) = symbol_type {
+                symbol["type"] = symbol_type;
+            }
+            isf["symbols"] = json!({"taint_flags": symbol});
         }
         // Leave readable zeroes after the table, not a partial address mask.
         bytes.resize(16, 0);
@@ -3587,17 +3604,51 @@ mod taint_tests {
         taint_letters(&context, &kernel, taints, is_module)
     }
 
+    /// The declared array of three entries, as a real symbol table writes it.
+    fn declared_array() -> Option<serde_json::Value> {
+        Some(json!({
+            "kind": "array", "count": 3, "subtype": {"kind": "struct", "name": "taint_flag"}
+        }))
+    }
+
     /// The letters a module is told apart by, for a set of taints.
     fn module_letters(taints: u64) -> String {
-        kernel_taint_letters(None, taints, true)
+        kernel_taint_letters(None, None, taints, true)
     }
 
     #[test]
-    fn embedded_taint_flags_filter_modules_only_when_the_field_exists() {
-        assert_eq!(kernel_taint_letters(Some(true), 0b110, true), "GO");
-        assert_eq!(kernel_taint_letters(Some(true), 0b110, false), "GFO");
-        assert_eq!(kernel_taint_letters(Some(false), 0b110, true), "GFO");
-        assert_eq!(kernel_taint_letters(Some(false), 0b100, false), "GWO");
+    fn embedded_taint_flags_stop_at_the_declared_array_length() {
+        assert_eq!(
+            kernel_taint_letters(Some(true), declared_array(), 0b110, true),
+            "GO"
+        );
+        assert_eq!(
+            kernel_taint_letters(Some(true), declared_array(), 0b110, false),
+            "GFO"
+        );
+        assert_eq!(
+            kernel_taint_letters(Some(false), declared_array(), 0b110, true),
+            "GFO"
+        );
+        assert_eq!(
+            kernel_taint_letters(Some(false), declared_array(), 0b100, false),
+            "GWO"
+        );
+    }
+
+    #[test]
+    fn embedded_taint_flags_keep_the_legacy_walk_without_type_or_count() {
+        let without_count = json!({
+            "kind": "array", "subtype": {"kind": "struct", "name": "taint_flag"}
+        });
+        assert_eq!(
+            kernel_taint_letters(Some(false), None, 0b110, false),
+            "GFOZ"
+        );
+        assert_eq!(
+            kernel_taint_letters(Some(false), Some(without_count), 0b110, true),
+            "GFOZ"
+        );
     }
 
     /// The letters spelled out the way `taints_described` spells them: a letter
