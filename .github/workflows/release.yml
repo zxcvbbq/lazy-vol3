@@ -82,13 +82,14 @@ jobs:
 
           $metadata = cargo metadata --format-version 1 --locked --filter-platform $env:TARGET --features xz2/static,columnar-export
           if ($LASTEXITCODE -ne 0) { throw 'Could not resolve locked release dependencies' }
-          $packages = @((ConvertFrom-Json -InputObject $metadata).packages | Where-Object { $_.name -match '^(arrow-.+|parquet)$' })
-          if ($packages.Count -eq 0) { throw 'Arrow and Parquet dependencies are missing' }
+          $packages = (ConvertFrom-Json -InputObject $metadata).packages
+          $arrowPackages = @($packages | Where-Object { $_.name -match '^(arrow-.+|parquet)$' })
+          if ($arrowPackages.Count -eq 0) { throw 'Arrow and Parquet dependencies are missing' }
           # The Arrow crates and Parquet share one license and notice pair.
           foreach ($file in 'LICENSE', 'NOTICE') {
             $destination = Join-Path $name "$file-APACHE-ARROW.txt"
             $expected = $null
-            foreach ($package in $packages) {
+            foreach ($package in $arrowPackages) {
               $source = Join-Path (Split-Path -LiteralPath $package.manifest_path) "$file.txt"
               $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
               if ($null -eq $expected) {
@@ -99,6 +100,39 @@ jobs:
               }
             }
           }
+          # Include the original terms for additional code used by columnar exports.
+          $licenses = [ordered]@{
+            'arrow-array' = @('LICENSE-MIT', 'LICENSE-CHRONOUTIL.txt')
+            'twox-hash' = @('LICENSE.txt', 'LICENSE-TWOX-HASH.txt')
+            'ahash' = @('LICENSE-MIT', 'LICENSE-AHASH.txt')
+            'const-random' = @('LICENSE-MIT', 'LICENSE-CONST-RANDOM.txt')
+            'const-random-macro' = @('LICENSE-MIT', 'LICENSE-CONST-RANDOM-MACRO.txt')
+            'crunchy' = @('LICENSE', 'LICENSE-CRUNCHY.txt')
+            'half' = @('LICENSE-MIT', 'LICENSE-HALF.txt')
+            'num-bigint@0.5.1' = @('LICENSE-MIT', 'LICENSE-NUM-BIGINT.txt')
+            'num-complex' = @('LICENSE-MIT', 'LICENSE-NUM-COMPLEX.txt')
+            'seq-macro' = @('LICENSE-MIT', 'LICENSE-SEQ-MACRO.txt')
+            'tiny-keccak' = @('LICENSE', 'LICENSE-TINY-KECCAK.txt')
+            'zerocopy-derive' = @('LICENSE-MIT', 'LICENSE-ZEROCOPY-DERIVE.txt')
+          }
+          foreach ($entry in $licenses.GetEnumerator()) {
+            $crate, $version = $entry.Key -split '@', 2
+            $sources = @($packages | Where-Object { $_.name -eq $crate -and (!$version -or $_.version -eq $version) })
+            if ($sources.Count -ne 1) { throw "Expected one locked package for $($entry.Key)" }
+            $file, $destination = $entry.Value
+            $source = Join-Path (Split-Path -LiteralPath $sources[0].manifest_path) $file
+            Copy-Item -LiteralPath $source -Destination (Join-Path $name $destination)
+          }
+          # The Rust FlatBuffers package carries its copyright in source headers.
+          $flatbuffersNotice = @(
+            'FlatBuffers is distributed under the Apache License, Version 2.0.'
+            'See LICENSE-APACHE-ARROW.txt for the license terms.'
+            'Copyright 2018 Google Inc. All rights reserved.'
+            'Copyright 2020 Google Inc. All rights reserved.'
+            'Copyright 2021 Google Inc. All rights reserved.'
+            ''
+          ) -join "`n"
+          Set-Content -LiteralPath (Join-Path $name 'NOTICE-FLATBUFFERS.txt') -Value $flatbuffersNotice -Encoding ascii -NoNewline
           "ARCHIVE_DIR=$name" >> $env:GITHUB_ENV
 
       - name: Package Linux and macOS

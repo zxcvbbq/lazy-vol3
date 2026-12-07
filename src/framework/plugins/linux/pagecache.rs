@@ -19,7 +19,7 @@ use crate::framework::renderers::{Column, ColumnType, TreeGrid, Value};
 use crate::framework::symbols::linux::{
     mount_points, path_for_mount, read_qstr, walk_hlist, xarray_entries,
 };
-use crate::framework::tar::{Archive, write_compressed};
+use crate::framework::tar::{Archive, write_compressed_with_output};
 
 /// Lists files from memory
 pub struct Files;
@@ -862,11 +862,25 @@ mod tests {
     }
 
     #[test]
-    fn recover_fs_reports_output_open_failure() {
+    fn recover_fs_discovery_failure_does_not_open_archive() {
         use super::{Configuration, Plugin, RecoverFs};
-        use crate::error::VolatilityError;
         use crate::framework::plugins::with_run_output;
+        use std::fs;
 
+        let (context, _) = page_object("{}", &[]);
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("recovered_fs.tar.gz");
+        fs::write(&original, b"previous archive").unwrap();
+
+        let (result, _) = with_run_output(directory.path().to_owned(), || {
+            RecoverFs.run(context, &Configuration::new())
+        });
+        assert!(result.unwrap_err().to_string().contains("init_task"));
+        assert_eq!(fs::read(&original).unwrap(), b"previous archive");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    fn empty_task_context() -> Arc<Context> {
         let (context, _) = page_object_with_types(
             r#""task_struct": {"kind": "struct", "size": 16, "fields": {
                     "tasks": {"offset": 0, "type": {"kind": "struct", "name": "list_head"}}
@@ -899,10 +913,50 @@ mod tests {
             isf,
             x64_native_table(),
         )));
+        context
+    }
+
+    #[test]
+    fn recover_fs_reports_output_open_failure() {
+        use super::{Configuration, Plugin, RecoverFs};
+        use crate::error::VolatilityError;
+        use crate::framework::plugins::with_run_output;
+
         let (result, _) = with_run_output(std::env::current_exe().unwrap(), || {
-            RecoverFs.run(context, &Configuration::new())
+            RecoverFs.run(empty_task_context(), &Configuration::new())
         });
         assert!(matches!(result, Err(VolatilityError::Io(_))), "{result:?}");
+    }
+
+    #[test]
+    fn recover_fs_rerun_publishes_a_complete_numbered_archive() {
+        use super::{Configuration, Plugin, RecoverFs};
+        use crate::framework::plugins::with_run_output;
+        use std::{fs, io::Read};
+
+        let context = empty_task_context();
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().join("output");
+        let run = || {
+            let (result, _) = with_run_output(directory.clone(), || {
+                RecoverFs.run(Arc::clone(&context), &Configuration::new())
+            });
+            assert!(result.unwrap().is_empty());
+        };
+
+        run();
+        let original = directory.join("recovered_fs.tar.gz");
+        let original_bytes = fs::read(&original).unwrap();
+        run();
+        assert_eq!(fs::read(&original).unwrap(), original_bytes);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+
+        let rerun = fs::File::open(directory.join("recovered_fs.tar-1.gz")).unwrap();
+        let mut contents = Vec::new();
+        flate2::read::GzDecoder::new(rerun)
+            .read_to_end(&mut contents)
+            .unwrap();
+        assert_eq!(contents, vec![0; 10240]);
     }
 
     #[test]
@@ -1151,12 +1205,27 @@ impl Plugin for RecoverFs {
         let format = config
             .get_string("compression_format")
             .unwrap_or_else(|| "gz".to_string());
+        let entries = cached_inodes(&context, &kernel, false)?;
         let name = format!("recovered_fs.tar.{format}");
-        write_compressed(
+        let path = crate::framework::plugins::output_path(&name);
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let (grid, temporary) = write_compressed_with_output(
             &format,
-            || crate::framework::plugins::open_extracted(&name).map(|(_, file)| file),
-            |archive| self.recover(&context, &kernel, tmpfs_only, archive),
-        )
+            || {
+                std::fs::create_dir_all(directory)?;
+                tempfile::NamedTempFile::new_in(directory)
+            },
+            |archive| self.recover(&context, &kernel, tmpfs_only, &entries, archive),
+        )?;
+        temporary.as_file().sync_all()?;
+        let chosen = crate::framework::plugins::free_extracted_name(&name);
+        temporary
+            .persist_noclobber(crate::framework::plugins::output_path(&chosen))
+            .map_err(|error| error.error)?;
+        Ok(grid)
     }
 }
 
@@ -1166,6 +1235,7 @@ impl RecoverFs {
         context: &Arc<Context>,
         kernel: &Module,
         tmpfs_only: bool,
+        entries: &[CachedInode],
         archive: &mut Archive<'_>,
     ) -> Result<TreeGrid> {
         let mut grid = TreeGrid::new(self.columns());
@@ -1179,7 +1249,7 @@ impl RecoverFs {
             .map(|since| since.as_secs_f64())
             .unwrap_or(0.0);
 
-        for entry in cached_inodes(context, kernel, false)? {
+        for entry in entries {
             let mode = entry
                 .inode
                 .member("i_mode")
@@ -1261,7 +1331,7 @@ impl RecoverFs {
                 }
             };
 
-            let mut values = inode_row(&entry);
+            let mut values = inode_row(entry);
             if let Some(target) = target {
                 let index = values.len() - 2;
                 values[index] = Value::string(format!("{} -> {target}", entry.path));

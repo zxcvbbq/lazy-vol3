@@ -35,6 +35,15 @@ pub fn write_compressed<W: Write, T>(
     open: impl FnOnce() -> io::Result<W>,
     add_members: impl FnOnce(&mut Archive<'_>) -> Result<T>,
 ) -> Result<T> {
+    write_compressed_with_output(format, open, add_members).map(|(result, _)| result)
+}
+
+/// Return the flushed destination so the caller can publish it after completion.
+pub(crate) fn write_compressed_with_output<W: Write, T>(
+    format: &str,
+    open: impl FnOnce() -> io::Result<W>,
+    add_members: impl FnOnce(&mut Archive<'_>) -> Result<T>,
+) -> Result<(T, W)> {
     let write = |output: &mut dyn Write| {
         let mut archive = Archive::new(output);
         let result = add_members(&mut archive)?;
@@ -64,7 +73,7 @@ pub fn write_compressed<W: Write, T>(
         }
     };
     output.flush()?;
-    Ok(result)
+    Ok((result, output))
 }
 
 /// What an entry is.

@@ -780,10 +780,10 @@ mod tests {
     }
 
     /// Run detection twice over one image whose virtual layer maps physical
-    /// 0x5000 at 0x8000_5000. `headers` adds a PE image whose debug directory
-    /// names the record at RVA 0x1100, and `basename` is what the record at
-    /// physical 0x5100 names: the scan reads that one, the mapped page reads
-    /// what the directory says.
+    /// 0x5000 at 0x8000_5000. With `headers`, the scan hits the record at
+    /// physical 0x5000 first. The PE debug directory selects RVA 0x1100,
+    /// which is virtual 0x8000_5100 and is backed by physical 0x5100 on the
+    /// same page. That record names `basename`.
     fn detect_twice(
         identity: &str,
         headers: bool,
@@ -845,8 +845,8 @@ mod tests {
         let scratch = PathBuf::from(std::env::temp_dir()).join(format!("lazy-windows-{identity}"));
         // A run that failed before cleaning up may have left facts behind.
         std::fs::remove_dir_all(&scratch).ok();
-        // The first run's fallback record names ntkrnlmp, so that directory is
-        // what offline lookup can read.
+        // The first scan hit names ntkrnlmp in these fixtures, so provide its
+        // symbols for offline lookup.
         let symbols = scratch.join("windows").join("ntkrnlmp.pdb");
         std::fs::create_dir_all(&symbols).unwrap();
         std::fs::write(
@@ -896,9 +896,9 @@ mod tests {
         let (runs, scratch) = detect_twice("physical-record", true, "ntkrnlmp.pdb");
         assert_eq!(runs[0].1.as_ref().unwrap().offset, 0x8000_4000);
 
-        // A scan found the record at physical 0x5100, but the image that owns
-        // it sits at virtual 0x8000_4000, where the mapped record is at
-        // 0x8000_5100. Only that address can be checked on the next open.
+        // The scan first finds physical 0x5000. The image's debug RVA 0x1100
+        // selects virtual 0x8000_5100, backed by physical 0x5100 on the same
+        // page. The next open can check that virtual address.
         assert_eq!(
             runs[0].2.as_ref().map(|facts| facts.banner_offset),
             Some(0x8000_5100)
@@ -911,9 +911,9 @@ mod tests {
         std::fs::remove_dir_all(PathBuf::from(scratch)).ok();
     }
 
-    /// A fallback record that shares the mapped record's GUID and age but names
-    /// another PDB loads its own symbols; the mapped record is not cached, so
-    /// the next open searches where those symbols actually are.
+    /// The scan hit supplies the symbols. When the PE-selected record shares
+    /// its GUID and age but names another PDB, detection leaves it out of the
+    /// cache and the next open repeats the scan.
     #[test]
     fn a_cache_entry_is_not_written_for_a_mapped_record_naming_another_pdb() {
         use std::path::PathBuf;
