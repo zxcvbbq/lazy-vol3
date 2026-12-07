@@ -133,6 +133,10 @@ impl RenderOptions {
         Ok(ignored)
     }
 
+    pub(super) fn filters_rows(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
     /// Whether a row should be left out.
     ///
     /// With no rules nothing is filtered. Otherwise a row has to satisfy at

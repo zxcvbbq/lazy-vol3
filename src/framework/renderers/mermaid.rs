@@ -15,7 +15,7 @@ impl Renderer for MermaidRenderer {
     fn render(&self, grid: &TreeGrid, output: &mut dyn Write) -> crate::Result<()> {
         super::require_complete(grid)?;
         writeln!(output, "graph TD")?;
-        for (index, (row, parent)) in grid.rows().iter().zip(row_parents(grid.rows())).enumerate() {
+        for (index, (row, parent)) in row_parents(grid.rows().iter()).enumerate() {
             write!(output, "\t")?;
             if let Some(parent) = parent {
                 write!(output, "n{} --> ", parent + 1)?;
@@ -49,6 +49,7 @@ fn escape(text: &str) -> String {
             '<' => "&lt;",
             '>' => "&gt;",
             '#' => "#35;", // A literal hash cannot introduce a Mermaid entity.
+            '%' => "#37;", // Mermaid processes directives before quoted labels.
             '\\' => "#92;",
             '\r' if chars.peek() == Some(&'\n') => continue,
             '\r' | '\n' => "<br>",

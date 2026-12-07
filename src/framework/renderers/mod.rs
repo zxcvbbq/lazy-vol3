@@ -653,9 +653,10 @@ fn require_complete(grid: &TreeGrid) -> Result<()> {
 }
 
 /// Preorder parent IDs, with one stack entry per ancestor even if depths skip levels.
-fn row_parents(rows: &[Row]) -> impl Iterator<Item = Option<usize>> + '_ {
-    rows.iter()
-        .enumerate()
+fn row_parents<'a>(
+    rows: impl Iterator<Item = &'a Row>,
+) -> impl Iterator<Item = (&'a Row, Option<usize>)> {
+    rows.enumerate()
         .scan(Vec::<(usize, usize)>::new(), |ancestors, (index, row)| {
             while ancestors
                 .last()
@@ -665,7 +666,7 @@ fn row_parents(rows: &[Row]) -> impl Iterator<Item = Option<usize>> + '_ {
             }
             let parent = ancestors.last().map(|&(_, id)| id);
             ancestors.push((row.depth, index));
-            Some(parent)
+            Some((row, parent))
         })
 }
 
@@ -688,7 +689,7 @@ mod tests {
     fn export_mermaid_uses_preorder_parents_and_escapes_labels() {
         let mut grid = TreeGrid::new(vec![Column::string("N<ame>"), Column::uint("PID")]);
         for (depth, name) in [
-            (0, "host\"<br>&#34;\r\nnext"),
+            (0, "host\"<br>&#34;\r\n%%{literal}%% %% note"),
             (2, "child"),
             (usize::MAX, "grandchild"),
             (2, "sibling"),
@@ -703,7 +704,7 @@ mod tests {
             String::from_utf8(out).unwrap(),
             concat!(
                 "graph TD\n",
-                "\tn1[\"N&lt;ame&gt;:host&quot;&lt;br&gt;&amp;#35;34;<br>next<br>PID:0x2a\"]\n",
+                "\tn1[\"N&lt;ame&gt;:host&quot;&lt;br&gt;&amp;#35;34;<br>#37;#37;{literal}#37;#37; #37;#37; note<br>PID:0x2a\"]\n",
                 "\tn1 --> n2[\"N&lt;ame&gt;:child<br>PID:0x2a\"]\n",
                 "\tn2 --> n3[\"N&lt;ame&gt;:grandchild<br>PID:0x2a\"]\n",
                 "\tn1 --> n4[\"N&lt;ame&gt;:sibling<br>PID:0x2a\"]\n",

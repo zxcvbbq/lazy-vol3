@@ -3,12 +3,14 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
-use std::io::Write;
+use std::{collections::BTreeMap, io::Write};
 
-use serde_json::{json, Map, Value as JsonValue};
+use serde_json::{Value as JsonValue, json};
 
 use crate::error::Result;
-use crate::framework::renderers::{ColumnType, Renderer, TreeGrid, Value};
+use crate::framework::renderers::{
+    Column, ColumnType, Renderer, Row, TreeGrid, Value, row_parents,
+};
 
 /// Convert a cell into JSON, preserving its type rather than stringifying it.
 ///
@@ -98,76 +100,11 @@ pub struct JsonRenderer {
     pub options: crate::framework::renderers::filter::RenderOptions,
 }
 
-impl JsonRenderer {
-    /// Build the tree of records the grid describes.
-    fn records(&self, grid: &TreeGrid) -> Result<Vec<JsonValue>> {
-        let ignored = self.options.ignored(grid)?;
-        let mut roots: Vec<JsonValue> = Vec::new();
-        // The object most recently seen at each depth, so a row can be added to
-        // the one above it.
-        let mut path: Vec<usize> = Vec::new();
-        let mut nodes: Vec<JsonValue> = Vec::new();
-        let mut parents: Vec<Option<usize>> = Vec::new();
-
-        for row in grid.rows() {
-            let rendered: Vec<String> =
-                row.values.iter().map(|value| value.to_string()).collect();
-            if self.options.filtered(&rendered) {
-                continue;
-            }
-
-            let mut object = Map::new();
-            for (index, (column, value)) in
-                grid.columns().iter().zip(row.values.iter()).enumerate()
-            {
-                if ignored.contains(&index) {
-                    continue;
-                }
-                object.insert(column.name.clone(), to_json(value, column.column_type));
-            }
-            object.insert("__children".to_string(), json!([]));
-
-            // A row belongs to the last row shallower than it.
-            while path.len() > row.depth {
-                path.pop();
-            }
-            let parent = path.last().copied();
-            nodes.push(JsonValue::Object(object));
-            parents.push(parent);
-            path.push(nodes.len() - 1);
-        }
-
-        // A row always follows its parent, so working backwards means a node
-        // is complete before it is placed inside the one above it.
-        for index in (0..nodes.len()).rev() {
-            let Some(parent) = parents[index] else {
-                continue;
-            };
-            let node = nodes[index].take();
-            if let Some(children) = nodes[parent]
-                .get_mut("__children")
-                .and_then(|children| children.as_array_mut())
-            {
-                children.insert(0, node);
-            }
-        }
-        for (index, node) in nodes.into_iter().enumerate() {
-            if parents[index].is_none() {
-                roots.push(node);
-            }
-        }
-        Ok(roots)
-    }
-}
-
 impl Renderer for JsonRenderer {
     fn render(&self, grid: &TreeGrid, output: &mut dyn Write) -> Result<()> {
         use crate::framework::renderers::Truncation;
 
         writeln!(output)?;
-        // A plugin that stopped part way through leaves this renderer with
-        // nothing to write: it holds every row until the end, and the end never
-        // came. Where the failure was reported, two blank lines mark it.
         match grid.truncation() {
             Truncation::None => {}
             Truncation::Abrupt | Truncation::Discarded => return Ok(()),
@@ -176,71 +113,129 @@ impl Renderer for JsonRenderer {
                 return Ok(());
             }
         }
-        let records = self.records(grid)?;
-        if self.lines {
-            for record in &records {
-                writeln!(output, "{}", compact(record))?;
+
+        let ignored = self.options.ignored(grid)?;
+        let columns = grid.columns();
+        // As with the old object map, the last duplicate column wins and
+        // __children is reserved for the tree.
+        let fields: BTreeMap<_, _> = columns
+            .iter()
+            .enumerate()
+            .filter(|(index, column)| !ignored.contains(index) && column.name != "__children")
+            .map(|(index, column)| (column.name.as_str(), index))
+            .collect();
+        let fields: Vec<_> = fields.into_iter().collect();
+        let (before, after) =
+            fields.split_at(fields.partition_point(|(name, _)| *name < "__children"));
+        let visible = grid.rows().iter().filter(|row| {
+            !self.options.filters_rows() || {
+                let cells: Vec<_> = row.values.iter().map(Value::to_string).collect();
+                !self.options.filtered(&cells)
             }
-        } else {
-            writeln!(output, "{}", indented(&JsonValue::Array(records), 0))?;
+        });
+        let mut rows = row_parents(visible).enumerate().peekable();
+        let mut writer = JsonWriter {
+            output,
+            columns,
+            lines: self.lines,
+        };
+        let mut open = Vec::new();
+        let mut needs_separator = false;
+        if !self.lines {
+            write!(writer.output, "[")?;
+        }
+        while let Some((index, (row, parent))) = rows.next() {
+            if needs_separator && (!self.lines || parent.is_some()) {
+                writer.separator()?;
+            }
+            // Each ancestor adds an object and its __children array.
+            let level = 2 * open.len() + 1;
+            writer.indent(level)?;
+            write!(writer.output, "{{")?;
+            writer.fields(row, before, level + 1, false)?;
+            if !before.is_empty() {
+                writer.separator()?;
+            }
+            writer.indent(level + 1)?;
+            write!(writer.output, "\"__children\": [")?;
+
+            let next_parent = rows.peek().and_then(|(_, (_, parent))| *parent);
+            if next_parent == Some(index) {
+                open.push((index, row));
+                needs_separator = false;
+                continue;
+            }
+
+            writer.finish_row(row, after, level)?;
+            while let Some(&(index, row)) = open.last() {
+                if next_parent == Some(index) {
+                    break;
+                }
+                open.pop();
+                let level = 2 * open.len() + 1;
+                writer.indent(level + 1)?;
+                writer.finish_row(row, after, level)?;
+            }
+            needs_separator = true;
+        }
+        if !self.lines {
+            if needs_separator {
+                writer.indent(0)?;
+            }
+            writeln!(writer.output, "]")?;
         }
         Ok(())
     }
 }
 
-/// One record on a line, with the spacing Python's `json.dumps` uses.
-fn compact(value: &JsonValue) -> String {
-    match value {
-        JsonValue::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            format!(
-                "{{{}}}",
-                keys.iter()
-                    .map(|key| format!("{}: {}", scalar(&json!(key)), compact(&map[*key])))
-                    .collect::<Vec<String>>()
-                    .join(", ")
-            )
-        }
-        JsonValue::Array(items) => format!(
-            "[{}]",
-            items.iter().map(compact).collect::<Vec<String>>().join(", ")
-        ),
-        other => scalar(other),
-    }
+struct JsonWriter<'a> {
+    output: &'a mut dyn Write,
+    columns: &'a [Column],
+    lines: bool,
 }
 
-/// The same, laid out over several lines with two spaces of indent per level.
-fn indented(value: &JsonValue, depth: usize) -> String {
-    let pad = "  ".repeat(depth + 1);
-    let closing = "  ".repeat(depth);
-    match value {
-        JsonValue::Object(map) if !map.is_empty() => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            format!(
-                "{{\n{}\n{closing}}}",
-                keys.iter()
-                    .map(|key| format!(
-                        "{pad}{}: {}",
-                        scalar(&json!(key)),
-                        indented(&map[*key], depth + 1)
-                    ))
-                    .collect::<Vec<String>>()
-                    .join(",\n")
-            )
+impl JsonWriter<'_> {
+    fn indent(&mut self, level: usize) -> Result<()> {
+        if !self.lines {
+            write!(self.output, "\n{:width$}", "", width = 2 * level)?;
         }
-        JsonValue::Array(items) if !items.is_empty() => format!(
-            "[\n{}\n{closing}]",
-            items
-                .iter()
-                .map(|item| format!("{pad}{}", indented(item, depth + 1)))
-                .collect::<Vec<String>>()
-                .join(",\n")
-        ),
-        JsonValue::Object(_) => "{}".to_string(),
-        JsonValue::Array(_) => "[]".to_string(),
-        other => scalar(other),
+        Ok(())
+    }
+
+    fn separator(&mut self) -> Result<()> {
+        self.output
+            .write_all(if self.lines { b", " } else { b"," })?;
+        Ok(())
+    }
+
+    fn fields(
+        &mut self,
+        row: &Row,
+        fields: &[(&str, usize)],
+        level: usize,
+        mut separated: bool,
+    ) -> Result<()> {
+        for &(name, index) in fields {
+            if separated {
+                self.separator()?;
+            }
+            self.indent(level)?;
+            let value = to_json(&row.values[index], self.columns[index].column_type);
+            write!(self.output, "{}: {}", scalar(&json!(name)), scalar(&value))?;
+            separated = true;
+        }
+        Ok(())
+    }
+
+    fn finish_row(&mut self, row: &Row, after: &[(&str, usize)], level: usize) -> Result<()> {
+        write!(self.output, "]")?;
+        self.fields(row, after, level + 1, true)?;
+        self.indent(level)?;
+        write!(self.output, "}}")?;
+        if self.lines && level == 1 {
+            writeln!(self.output)?;
+        }
+        Ok(())
     }
 }
 
@@ -277,3 +272,77 @@ fn escape_non_ascii(text: &str) -> String {
     escaped
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framework::renderers::Column;
+
+    #[test]
+    fn export_json_keeps_nearest_shallower_visible_parents() {
+        let mut grid = TreeGrid::new(vec![Column::string("Name"), Column::string("Hide")]);
+        for (depth, name) in [
+            (0, "root"),
+            (2, "child"),
+            (5, "deep"),
+            (1, "skip"),
+            (2, "sibling"),
+            (0, "other"),
+        ] {
+            grid.push(depth, vec![Value::string(name), Value::string("secret")])
+                .unwrap();
+        }
+        let mut renderer = JsonRenderer {
+            lines: true,
+            ..Default::default()
+        };
+        renderer.options.prepare(&grid, &["-Name,skip".into()]);
+        renderer.options.hidden = Some(vec!["hide".into()]);
+        let mut output = Vec::new();
+        renderer.render(&grid, &mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            concat!(
+                "\n{\"Name\": \"root\", \"__children\": [{\"Name\": \"child\", \"__children\": [{\"Name\": \"deep\", \"__children\": []}]}, ",
+                "{\"Name\": \"sibling\", \"__children\": []}]}\n",
+                "{\"Name\": \"other\", \"__children\": []}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn export_json_preserves_pretty_spacing_and_sorted_keys() {
+        let mut grid = TreeGrid::new(vec![
+            Column::string("lower"),
+            Column::string("Name"),
+            Column::string("__children"),
+        ]);
+        grid.push(
+            0,
+            vec![
+                Value::string("é"),
+                Value::string("root"),
+                Value::string("ignored"),
+            ],
+        )
+        .unwrap();
+        grid.push(
+            1,
+            vec![
+                Value::string("🦀"),
+                Value::string("child"),
+                Value::string("ignored"),
+            ],
+        )
+        .unwrap();
+        let mut output = Vec::new();
+        JsonRenderer::default().render(&grid, &mut output).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            concat!(
+                "\n[\n  {\n    \"Name\": \"root\",\n    \"__children\": [\n      {\n",
+                "        \"Name\": \"child\",\n        \"__children\": [],\n        \"lower\": \"\\ud83e\\udd80\"\n",
+                "      }\n    ],\n    \"lower\": \"\\u00e9\"\n  }\n]\n",
+            )
+        );
+    }
+}

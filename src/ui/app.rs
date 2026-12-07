@@ -242,6 +242,9 @@ impl App {
                 .export_job
                 .take()
                 .map(|job| job.join().and_then(|result| result));
+            if self.export_status.as_ref().is_some_and(Result::is_err) {
+                self.quit_requested = false;
+            }
             redraw = true;
         }
         if self.results.poll() {

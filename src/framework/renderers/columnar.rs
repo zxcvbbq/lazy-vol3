@@ -89,7 +89,7 @@ fn batches(
     schema: SchemaRef,
     nested: bool,
 ) -> impl Iterator<Item = Result<RecordBatch>> + '_ {
-    let mut parents = row_parents(grid.rows());
+    let mut parents = row_parents(grid.rows().iter());
     grid.rows()
         .chunks(BATCH_ROWS)
         .enumerate()
@@ -106,7 +106,7 @@ fn batches(
                 let parent_ids = parents
                     .by_ref()
                     .take(rows.len())
-                    .map(|id| id.map(|id| id as u64));
+                    .map(|(_, id)| id.map(|id| id as u64));
                 arrays.push(Arc::new(UInt64Array::from_iter_values(ids)));
                 arrays.push(Arc::new(UInt64Array::from_iter(parent_ids)));
             }

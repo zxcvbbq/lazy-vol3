@@ -83,7 +83,7 @@ With the Results pane focused, press `e`, use the arrow keys to choose a format,
 
 CSV, JSON, JSONL, and Mermaid are available in every build. For Arrow IPC streams and Snappy-compressed Parquet, use a build with `columnar-export`. The release workflow enables this feature. To enable it when building from source, run `cargo build --release --locked --features columnar-export`.
 
-Arrow and Parquet preserve typed values, including raw bytes, unsigned addresses, nulls, and timestamps at millisecond resolution. Tree results include zero-based `_vol_id` and nullable `_vol_parent_id` columns. Flat results contain only the plugin's columns.
+Arrow and Parquet preserve typed values, including raw bytes, unsigned addresses, nulls, and timestamps at millisecond resolution. Tree results include zero-based `_vol_id` and nullable `_vol_parent_id` columns. Flat results contain only the plugin's columns. The Volatility 3 columnar type mapping uses the column types declared by each lazy-vol3 plugin.
 
 ## License
 

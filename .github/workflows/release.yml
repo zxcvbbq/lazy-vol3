@@ -69,13 +69,44 @@ jobs:
         # Bundle liblzma so macOS archives do not depend on a Homebrew path.
         run: cargo build --release --locked --features xz2/static,columnar-export --target ${{ matrix.target }}
 
+      - name: Stage release documentation and licenses
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG -creplace '[^a-zA-Z0-9._-]', '-'
+          $name = "lazy-vol3-$tag-$env:PLATFORM"
+          New-Item -ItemType Directory -Path $name | Out-Null
+          Copy-Item -LiteralPath README.md -Destination $name
+          # Keep the tracked LICENSE bytes even on checkouts with CRLF conversion.
+          git -c core.autocrlf=false checkout-index "--prefix=$name/" -- LICENSE
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage the project LICENSE' }
+
+          $metadata = cargo metadata --format-version 1 --locked --filter-platform $env:TARGET --features xz2/static,columnar-export
+          if ($LASTEXITCODE -ne 0) { throw 'Could not resolve locked release dependencies' }
+          $packages = @((ConvertFrom-Json -InputObject $metadata).packages | Where-Object { $_.name -match '^(arrow-.+|parquet)$' })
+          if ($packages.Count -eq 0) { throw 'Arrow and Parquet dependencies are missing' }
+          # The Arrow crates and Parquet share one license and notice pair.
+          foreach ($file in 'LICENSE', 'NOTICE') {
+            $destination = Join-Path $name "$file-APACHE-ARROW.txt"
+            $expected = $null
+            foreach ($package in $packages) {
+              $source = Join-Path (Split-Path -LiteralPath $package.manifest_path) "$file.txt"
+              $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+              if ($null -eq $expected) {
+                Copy-Item -LiteralPath $source -Destination $destination
+                $expected = $hash
+              } elseif ($hash -ne $expected) {
+                throw "Unexpected $file.txt for $($package.name) $($package.version)"
+              }
+            }
+          }
+          "ARCHIVE_DIR=$name" >> $env:GITHUB_ENV
+
       - name: Package Linux and macOS
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          name="lazy-vol3-${RELEASE_TAG//[^a-zA-Z0-9._-]/-}-$PLATFORM"
-          mkdir "$name"
-          cp "target/$TARGET/release/lazy-vol3" README.md LICENSE "$name/"
+          name="$ARCHIVE_DIR"
+          cp "target/$TARGET/release/lazy-vol3" "$name/"
           printf 'tag %s\ncommit %s\nplatform %s\ntarget %s\n' \
             "$RELEASE_TAG" "$(git rev-parse HEAD)" "$PLATFORM" "$TARGET" > "$name/BUILD-INFO"
           tar -czf "$name.tar.gz" "$name"
@@ -85,11 +116,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tag = $env:RELEASE_TAG -replace '[^a-zA-Z0-9._-]', '-'
-          $name = "lazy-vol3-$tag-$env:PLATFORM"
+          $name = $env:ARCHIVE_DIR
           $archive = "$name.zip"
-          New-Item -ItemType Directory -Path $name | Out-Null
-          Copy-Item "target/$env:TARGET/release/lazy-vol3.exe", README.md, LICENSE $name
+          Copy-Item "target/$env:TARGET/release/lazy-vol3.exe" $name
           $commit = git rev-parse HEAD
           "tag $env:RELEASE_TAG`ncommit $commit`nplatform $env:PLATFORM`ntarget $env:TARGET" |
             Out-File -Encoding utf8 "$name/BUILD-INFO"

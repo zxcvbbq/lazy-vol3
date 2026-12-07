@@ -292,11 +292,14 @@ fn results_export_saves_unfiltered_rows_without_overwriting() {
     edit_path(&mut app, &path);
     press(&mut app, KeyCode::Char('q'));
     assert!(!app.can_exit());
-    tick_until(&mut app, App::can_exit);
+    tick_until(&mut app, |app| !app.busy());
+    assert!(!app.can_exit());
     let result = screen(&mut app);
     assert!(result.contains("already exists"));
     assert!(result.contains("1 / 2 matches"));
     assert_eq!(fs::read_to_string(path).unwrap(), text);
+    press(&mut app, KeyCode::Char('q'));
+    assert!(app.can_exit());
 }
 
 fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {

@@ -51,10 +51,13 @@ impl ExportFormat {
         let path_error =
             |error: io::Error| VolatilityError::Io(format!("{error} ({})", path.display()));
         let text = path.to_string_lossy();
-        let name = path
-            .file_name()
-            .filter(|_| !text.ends_with(std::path::is_separator) && !text.contains("://"))
-            .ok_or_else(|| VolatilityError::Io("Enter a local file path".into()))?;
+        let invalid_path = || VolatilityError::Io("Enter a local file path".into());
+        // Path components may skip a terminal `.` or separator.
+        let last = text.rsplit(std::path::is_separator).next();
+        if matches!(last, Some("" | "." | "..")) || text.contains("://") {
+            return Err(invalid_path());
+        }
+        let name = path.file_name().ok_or_else(invalid_path)?;
         #[cfg(windows)]
         if !local_windows_path(path) || name.to_string_lossy().contains(':') {
             return Err(VolatilityError::Io("Enter a local file path".into()));
@@ -118,6 +121,25 @@ fn local_windows_path(path: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::framework::renderers::{Column, Value};
+
+    #[test]
+    fn export_file_rejects_directory_forms_without_side_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let grid = TreeGrid::new(vec![Column::string("Name")]);
+        let mut suffixes = vec!["new-report/.", "new-report/..", "new-report/", ".", ".."];
+        if cfg!(windows) {
+            suffixes.extend([r"new-report\.", r"new-report\..", "new-report\\"]);
+        }
+        for suffix in suffixes {
+            let path = dir.path().join(suffix);
+            let error = ExportFormat::Json.save(&grid, &path).unwrap_err();
+            assert!(
+                error.to_string().contains("Enter a local file path"),
+                "{suffix}: {error}"
+            );
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        }
+    }
 
     #[test]
     fn export_file_rejects_incomplete_grids() {
