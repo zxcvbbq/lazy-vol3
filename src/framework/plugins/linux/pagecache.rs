@@ -947,11 +947,14 @@ mod tests {
         run();
         let original = directory.join("recovered_fs.tar.gz");
         let original_bytes = fs::read(&original).unwrap();
+        let occupied = directory.join("recovered_fs.tar-1.gz");
+        fs::create_dir(&occupied).unwrap();
         run();
         assert_eq!(fs::read(&original).unwrap(), original_bytes);
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        assert!(occupied.is_dir());
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
 
-        let rerun = fs::File::open(directory.join("recovered_fs.tar-1.gz")).unwrap();
+        let rerun = fs::File::open(directory.join("recovered_fs.tar-2.gz")).unwrap();
         let mut contents = Vec::new();
         flate2::read::GzDecoder::new(rerun)
             .read_to_end(&mut contents)
@@ -1212,7 +1215,7 @@ impl Plugin for RecoverFs {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."));
-        let (grid, temporary) = write_compressed_with_output(
+        let (grid, mut temporary) = write_compressed_with_output(
             &format,
             || {
                 std::fs::create_dir_all(directory)?;
@@ -1221,11 +1224,22 @@ impl Plugin for RecoverFs {
             |archive| self.recover(&context, &kernel, tmpfs_only, &entries, archive),
         )?;
         temporary.as_file().sync_all()?;
-        let chosen = crate::framework::plugins::free_extracted_name(&name);
-        temporary
-            .persist_noclobber(crate::framework::plugins::output_path(&chosen))
-            .map_err(|error| error.error)?;
-        Ok(grid)
+        let mut destination = path;
+        let mut suffix = 1u64;
+        loop {
+            match temporary.persist_noclobber(&destination) {
+                Ok(_) => return Ok(grid),
+                Err(error)
+                    if error.error.kind() == std::io::ErrorKind::AlreadyExists
+                        || destination.is_dir() =>
+                {
+                    temporary = error.file;
+                    destination.set_file_name(format!("recovered_fs.tar-{suffix}.{format}"));
+                    suffix += 1;
+                }
+                Err(error) => return Err(error.error.into()),
+            }
+        }
     }
 }
 

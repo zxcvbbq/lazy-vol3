@@ -120,8 +120,11 @@ jobs:
             $sources = @($packages | Where-Object { $_.name -eq $crate -and (!$version -or $_.version -eq $version) })
             if ($sources.Count -ne 1) { throw "Expected one locked package for $($entry.Key)" }
             $file, $destination = $entry.Value
-            $source = Join-Path (Split-Path -LiteralPath $sources[0].manifest_path) $file
-            Copy-Item -LiteralPath $source -Destination (Join-Path $name $destination)
+            $sourceDirectory = Split-Path -LiteralPath $sources[0].manifest_path
+            Copy-Item -LiteralPath (Join-Path $sourceDirectory $file) -Destination (Join-Path $name $destination)
+            if ($crate -eq 'half') {
+              Copy-Item -LiteralPath (Join-Path $sourceDirectory '.reuse/dep5') -Destination (Join-Path $name 'NOTICE-HALF.txt')
+            }
           }
           # The Rust FlatBuffers package carries its copyright in source headers.
           $flatbuffersNotice = @(
