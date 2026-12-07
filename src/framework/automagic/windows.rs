@@ -591,32 +591,29 @@ mod tests {
         memory[offset..offset + 8].copy_from_slice(&entry.to_le_bytes());
     }
 
-    fn x64_dtb_image(dtb: u64, nt_major: u32) -> Arc<Context> {
+    fn x64_dtb_image(dtbs: &[u64], nt_major: u32) -> Arc<Context> {
         const TABLES: u64 = 0x1AC000;
-        let mut memory = vec![0; 5 * PAGE_SIZE];
+        let mut memory = vec![0; (4 + dtbs.len()) * PAGE_SIZE];
         // Four packed pages: PDPT, PD, PT, and the kernel shared data page.
         put_entry(&mut memory, 0, (TABLES + 0x1000) | 1);
         put_entry(&mut memory, 0x1000, (TABLES + 0x2000) | 1);
         put_entry(&mut memory, 0x2000, (TABLES + 0x3000) | 1);
         memory[0x326C..0x3270].copy_from_slice(&nt_major.to_le_bytes());
-        // A randomized self-reference and the PML4 entry for 0xFFFF_F780_0000_0000.
-        put_entry(&mut memory, 0x4000 + 0x100 * 8, dtb | 1);
-        put_entry(&mut memory, 0x4000 + 0x1EF * 8, TABLES | 1);
+        let mut segments = vec![Segment::linear(TABLES, 0, 0x4000)];
+        for (index, &dtb) in dtbs.iter().enumerate() {
+            let offset = (4 + index) * PAGE_SIZE;
+            // Each PML4 self-references and maps the same kernel shared data page.
+            put_entry(&mut memory, offset + 0x100 * 8, dtb | 1);
+            put_entry(&mut memory, offset + 0x1EF * 8, TABLES | 1);
+            segments.push(Segment::linear(dtb, offset as u64, PAGE_SIZE as u64));
+        }
 
         let context = Arc::new(Context::new());
         context
             .layers
             .add(Arc::new(BufferLayer::new("packed", memory)));
-        let physical = SegmentedLayer::new(
-            "physical",
-            "packed",
-            vec![
-                Segment::linear(TABLES, 0, 0x4000),
-                Segment::linear(dtb, 0x4000, 0x1000),
-            ],
-            Default::default(),
-        )
-        .unwrap();
+        let physical =
+            SegmentedLayer::new("physical", "packed", segments, Default::default()).unwrap();
         context.layers.add(Arc::new(physical));
         context
     }
@@ -624,7 +621,7 @@ mod tests {
     #[test]
     fn finds_high_x64_dtb_on_the_final_complete_page() {
         let dtb = 0xA01000;
-        let context = x64_dtb_image(dtb, 10);
+        let context = x64_dtb_image(&[dtb], 10);
         assert_eq!(
             find_dtb(&context, "physical").unwrap(),
             Some((dtb, "WindowsIntel32e"))
@@ -632,9 +629,18 @@ mod tests {
     }
 
     #[test]
+    fn fast_pass_dtb_wins_over_a_valid_high_dtb() {
+        let context = x64_dtb_image(&[0xA01000, 0x1AB000], 10);
+        assert_eq!(
+            find_dtb(&context, "physical").unwrap(),
+            Some((0x1AB000, "WindowsIntel32e"))
+        );
+    }
+
+    #[test]
     fn finds_fast_pass_dtb_with_fewer_than_ten_present_pointers() {
         let dtb = 0x1AB000;
-        let context = x64_dtb_image(dtb, 10);
+        let context = x64_dtb_image(&[dtb], 10);
         assert_eq!(
             find_dtb(&context, "physical").unwrap(),
             Some((dtb, "WindowsIntel32e"))
@@ -644,7 +650,7 @@ mod tests {
     #[test]
     fn rejects_dtb_with_invalid_kuser_shared_data() {
         let dtb = 0x1AB000;
-        let context = x64_dtb_image(dtb, 7);
+        let context = x64_dtb_image(&[dtb], 7);
         let probe = IntelLayer::new("probe", "physical", dtb, WINDOWS_INTEL_32E);
         assert_eq!(
             paging_at(&context, "physical", dtb),
