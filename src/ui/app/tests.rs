@@ -439,6 +439,70 @@ fn results_retry_keeps_a_live_option_edit_and_clears_the_missing_kernel_result_o
 }
 
 #[test]
+fn table_layout_joins_borders_and_keeps_options_visible_on_resize() {
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("capture.raw");
+    fs::write(&image, [0; 8192]).unwrap();
+    let session = Session::open(Launch {
+        image,
+        custom: None,
+        offline: true,
+    })
+    .unwrap();
+    let mut app = App::new(Startup::ready(&session), PluginRegistry::new()).unwrap();
+    app.plugins.replace(vec![Arc::new(Banners)]);
+
+    for (width, height) in [(120, 30), (60, 20), (32, 16), (31, 15)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let rows: Vec<String> = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let screen = rows.join("\n");
+        assert!(screen.contains("Output directory"), "{screen}");
+        if width == 31 {
+            assert!(rows[0].starts_with("Capture  capture.raw"), "{screen}");
+            assert!(screen.contains("Tab focus"), "{screen}");
+            continue;
+        }
+        assert!(rows[0].starts_with("┌ lazy-vol3 "), "{screen}");
+        assert!(rows[1].contains("capture.raw │"), "{screen}");
+        assert!(
+            rows[2].starts_with('├') && rows[2].ends_with('┤'),
+            "{screen}"
+        );
+        let controls = rows.iter().find(|row| row.contains("Controls")).unwrap();
+        assert!(
+            controls.starts_with('├') && controls.ends_with('┤'),
+            "{screen}"
+        );
+        if width == 120 {
+            let divider = rows[2].chars().position(|ch| ch == '┬').unwrap();
+            assert_eq!(controls.chars().nth(divider), Some('┴'), "{screen}");
+        }
+        if width >= 60 {
+            let heading = rows.iter().position(|row| row.contains("Value")).unwrap();
+            let value = rows[heading].find("│ Value").unwrap();
+            let divider = rows[heading][..value].chars().count();
+            assert_eq!(
+                rows[heading + 1].chars().nth(divider),
+                Some('┼'),
+                "{screen}"
+            );
+            assert_eq!(
+                rows[heading + 2].chars().nth(divider),
+                Some('│'),
+                "{screen}"
+            );
+        }
+    }
+}
+
+#[test]
 fn review_opening_shows_search_paths_and_can_quit_immediately() {
     let custom = PathBuf::from("custom-symbols");
     let mut startup = Startup::open(Launch {

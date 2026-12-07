@@ -40,33 +40,53 @@ impl App {
         } else {
             Color::Yellow
         };
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(vec![
-                    "lazy-vol3  ".bold().fg(ACCENT),
-                    Span::raw(clean(&image)),
-                ]),
-                Line::from(vec![
-                    Span::raw(self.startup.os_label().to_owned()),
-                    "  ·  ".into(),
-                    self.startup.status().fg(status_color),
-                ]),
-                Line::raw("Tab focus   F5/x run   i image   r retry symbols   q quit"),
-            ]),
-            areas.header,
-        );
-
-        let borders = if areas.plugins.x < areas.work.x {
-            Borders::LEFT
+        let separator = if areas.framed { " │ " } else { "   ·   " };
+        let capture = Line::from(vec![
+            "Capture  ".bold().fg(ACCENT),
+            Span::raw(clean(&image)),
+            separator.fg(ACCENT),
+            Span::raw(self.startup.os_label()),
+            separator.fg(ACCENT),
+            self.startup.status().fg(status_color),
+        ]);
+        let tips = "Tab focus   F5/x run   i image   r retry symbols   q quit";
+        let side_by_side = areas.plugins.x < areas.work.x;
+        if areas.framed {
+            frame.render_widget(
+                Block::new()
+                    .borders(Borders::ALL)
+                    .title(Line::from(" lazy-vol3 ").bold().fg(ACCENT))
+                    .border_style(Style::new().fg(ACCENT)),
+                frame.area(),
+            );
+            frame.render_widget(Paragraph::new(capture), areas.header);
+            draw_rule(
+                frame,
+                areas.header_rule,
+                "",
+                side_by_side.then_some((areas.divider.x, "┬")),
+            );
         } else {
-            Borders::TOP
-        };
-        frame.render_widget(
-            Block::new()
-                .borders(borders)
-                .border_style(Style::new().fg(ACCENT)),
-            areas.divider,
-        );
+            let (capture_area, tips_area) = top(areas.header, 2);
+            frame.render_widget(Paragraph::new(capture), capture_area);
+            frame.render_widget(Paragraph::new(tips), tips_area);
+        }
+
+        if areas.framed && !side_by_side {
+            draw_rule(frame, areas.divider, "", None);
+        } else {
+            let borders = if side_by_side {
+                Borders::LEFT
+            } else {
+                Borders::TOP
+            };
+            frame.render_widget(
+                Block::new()
+                    .borders(borders)
+                    .border_style(Style::new().fg(ACCENT)),
+                areas.divider,
+            );
+        }
         self.draw_plugins(frame, areas.plugins.inner(Margin::new(1, 0)));
         let work = areas.work.inner(Margin::new(1, 0));
         if self.details_open || self.opening() {
@@ -123,7 +143,7 @@ impl App {
             if let Some(plugin) = self.plugins.selected() {
                 frame.render_widget(Paragraph::new(plugin.name().bold()), name);
                 match self.tab {
-                    Tab::Options => self.draw_options(frame, body),
+                    Tab::Options => self.draw_options(frame, body, areas.framed),
                     Tab::Results => self.draw_results(frame, body),
                 }
             } else {
@@ -134,6 +154,34 @@ impl App {
         if let Some(prompt) = &self.export_prompt {
             draw_export_prompt(frame, work, prompt);
         }
+        let controls = if areas.framed {
+            let (rule, controls) = top(areas.status, 1);
+            draw_rule(
+                frame,
+                rule,
+                "── Controls ",
+                side_by_side.then_some((areas.divider.x, "┴")),
+            );
+            controls
+        } else {
+            areas.status
+        };
+        let (context, shortcuts) = top(controls, 1);
+        frame.render_widget(
+            Paragraph::new(self.help(areas.framed)).style(Style::new().fg(ACCENT)),
+            context,
+        );
+        if shortcuts.height > 0 {
+            frame.render_widget(
+                Paragraph::new("Tab focus │ F5/x run │ i image │ q quit │ r retry symbols")
+                    .style(Style::new().fg(ACCENT)),
+                shortcuts,
+            );
+        }
+    }
+
+    /// The key hints for whatever the user can do next.
+    fn help(&self, framed: bool) -> String {
         let notice = self.export_status.as_ref().map(|result| match result {
             Ok(path) => format!("Exported {}", clean(&path.to_string_lossy())),
             Err(error) => format!("Export failed · {}", clean(&error.to_string())),
@@ -170,19 +218,23 @@ impl App {
                 (Focus::Body, Tab::Options) => {
                     "↑/↓ or j/k select field   Enter edit or cycle   F5/x run"
                 }
-                (Focus::Body, Tab::Results) => notice.as_deref().unwrap_or_else(|| {
+                (Focus::Body, Tab::Results) => {
+                    if let Some(notice) = notice {
+                        return notice;
+                    }
                     if self.results.grid().is_some() && !self.opening() {
                         "e export   / search   c scope   Enter cell   ↑/↓ rows   ←/→ columns"
                     } else {
                         "/ search   c scope   Enter cell   ↑/↓ rows   ←/→ columns"
                     }
-                }),
+                }
             }
         };
-        frame.render_widget(
-            Paragraph::new(help).style(Style::new().fg(ACCENT)),
-            areas.status,
-        );
+        if framed {
+            help.replace("   ", " │ ")
+        } else {
+            help.to_owned()
+        }
     }
 
     fn draw_plugins(&mut self, frame: &mut Frame, area: Rect) {
@@ -237,7 +289,7 @@ impl App {
         frame.render_widget(Paragraph::new(lines), list);
     }
 
-    fn draw_options(&mut self, frame: &mut Frame, area: Rect) {
+    fn draw_options(&mut self, frame: &mut Frame, area: Rect, framed: bool) {
         let Some(plugin) = self.plugins.selected() else {
             return;
         };
@@ -263,27 +315,56 @@ impl App {
             area = rest;
         }
 
-        let (list, detail) = top(area, area.height.saturating_sub(2).max(1));
-        let height = usize::from(list.height);
-        follow(
-            &mut self.option_offset,
-            self.option,
-            height,
-            self.fields.len() + 1,
-        );
-        let lines: Vec<_> = self
+        let rows: Vec<(String, String)> = self
             .fields
             .iter()
-            .map(field_label)
-            .chain(std::iter::once(format!(
-                "Output directory  {}",
-                self.output_dir.display()
+            .map(field_parts)
+            .chain(std::iter::once((
+                "Output directory".to_string(),
+                self.output_dir.display().to_string(),
             )))
+            .collect();
+        let label_width = rows
+            .iter()
+            .map(|(name, _)| Span::raw(name.as_str()).width())
+            .max()
+            .unwrap_or(0);
+        let table = framed && area.height >= 4 && usize::from(area.width) >= label_width + 9;
+        let gutter = if table { label_width } else { 0 };
+        let (heading, area) = top(area, if table { 2 } else { 0 });
+        let (list, detail) = top(area, area.height.saturating_sub(2).max(1));
+        let height = usize::from(list.height);
+        follow(&mut self.option_offset, self.option, height, rows.len());
+        let lines: Vec<_> = rows
+            .iter()
             .enumerate()
             .skip(self.option_offset)
             .take(height)
-            .map(|(index, text)| item(index == self.option, self.focus == Focus::Body, text))
+            .map(|(index, (name, value))| {
+                option_row(
+                    index == self.option,
+                    self.focus == Focus::Body,
+                    name,
+                    value,
+                    gutter,
+                )
+            })
             .collect();
+        if table {
+            let (header, rule) = top(heading, 1);
+            frame.render_widget(
+                Paragraph::new(option_row(false, false, "Option", "Value", gutter))
+                    .style(Style::new().fg(ACCENT).bold()),
+                header,
+            );
+            let divider = gutter + 3;
+            let rule_text = format!(
+                "{}┼{}",
+                "─".repeat(divider),
+                "─".repeat(usize::from(rule.width) - divider - 1)
+            );
+            frame.render_widget(Paragraph::new(rule_text.fg(ACCENT)), rule);
+        }
         frame.render_widget(Paragraph::new(lines), list);
         if let Some(draft) = &self.draft {
             let line = Line::raw(format!("> {draft}▏"));
@@ -459,7 +540,7 @@ fn follow(offset: &mut usize, cursor: usize, height: usize, len: usize) {
     *offset = (*offset).min(len.saturating_sub(height));
 }
 
-fn field_label(field: &FormField) -> String {
+fn field_parts(field: &FormField) -> (String, String) {
     let value = if !field.value.is_empty() {
         field.value.clone()
     } else if let Some(default) = &field.default {
@@ -469,7 +550,52 @@ fn field_label(field: &FormField) -> String {
     } else {
         "required".into()
     };
-    format!("--{}  {value}", field.name)
+    (format!("--{}", field.name), value)
+}
+
+fn draw_rule(frame: &mut Frame, row: Rect, title: &str, junction: Option<(u16, &str)>) {
+    let outer = frame.area();
+    let rule = Block::new()
+        .borders(Borders::TOP)
+        .border_style(Style::new().fg(ACCENT));
+    let rule = if title.is_empty() {
+        rule
+    } else {
+        rule.title(title)
+    };
+    frame.render_widget(rule, Rect::new(outer.x, row.y, outer.width, 1));
+    let buffer = frame.buffer_mut();
+    buffer[(outer.x, row.y)].set_symbol("├");
+    buffer[(outer.right() - 1, row.y)].set_symbol("┤");
+    if let Some((x, symbol)) = junction {
+        buffer[(x, row.y)].set_symbol(symbol);
+    }
+}
+
+fn option_row(
+    active: bool,
+    focused: bool,
+    name: &str,
+    value: &str,
+    gutter: usize,
+) -> Line<'static> {
+    let marker = if active { "▌" } else { " " };
+    let style = if active {
+        selected(focused)
+    } else {
+        Style::default()
+    };
+    let row = if gutter == 0 {
+        format!("{marker} {name}  {value}")
+    } else {
+        // Use display width rather than `{:width$}`, which counts bytes for
+        // characters outside ASCII.
+        format!(
+            "{marker} {name}{} │ {value}",
+            " ".repeat(gutter.saturating_sub(Span::raw(name).width()))
+        )
+    };
+    Line::raw(row).style(style)
 }
 
 fn default_text(value: &ConfigValue) -> String {

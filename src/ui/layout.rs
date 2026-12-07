@@ -1,11 +1,15 @@
-//! Where the header, the plugin list, the divider and the work pane sit.
+//! Place the capture header, plugin list, work pane, and controls.
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 
 const WIDE_MIN_WIDTH: u16 = 100;
+const FRAME_MIN_WIDTH: u16 = 32;
+const FRAME_MIN_HEIGHT: u16 = 16;
 
 pub struct LayoutAreas {
+    pub framed: bool,
     pub header: Rect,
+    pub header_rule: Rect,
     pub plugins: Rect,
     pub divider: Rect,
     pub work: Rect,
@@ -13,9 +17,22 @@ pub struct LayoutAreas {
 }
 
 pub fn split(area: Rect) -> LayoutAreas {
-    let (header, rest) = top(area, 3);
-    let (body, status) = top(rest, rest.height.saturating_sub(1));
-    let (plugins, divider, work) = if body.width >= WIDE_MIN_WIDTH {
+    let wide = area.width >= WIDE_MIN_WIDTH;
+    let framed = area.width >= FRAME_MIN_WIDTH && area.height >= FRAME_MIN_HEIGHT;
+    let area = if framed {
+        area.inner(Margin::new(1, 1))
+    } else {
+        area
+    };
+    let (header, rest) = top(area, if framed { 1 } else { 3 });
+    let (header_rule, rest) = top(rest, u16::from(framed));
+    let controls_height = if framed {
+        2 + u16::from(area.height >= 18)
+    } else {
+        1
+    };
+    let (body, status) = top(rest, rest.height.saturating_sub(controls_height));
+    let (plugins, divider, work) = if wide {
         let list_width = (body.width / 3).clamp(24, 44);
         let list = Rect::new(body.x, body.y, list_width, body.height);
         let divider = Rect::new(list.right(), body.y, 1, body.height);
@@ -32,7 +49,9 @@ pub fn split(area: Rect) -> LayoutAreas {
         (list, divider, work)
     };
     LayoutAreas {
+        framed,
         header,
+        header_rule,
         plugins,
         divider,
         work,
