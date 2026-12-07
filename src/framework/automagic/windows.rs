@@ -13,13 +13,15 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::error::Result;
+use crate::framework::automagic::DetectedOs;
 use crate::framework::automagic::image_cache;
 use crate::framework::automagic::pdbscan;
-use crate::framework::automagic::DetectedOs;
 use crate::framework::context::{Context, Module};
-use crate::framework::layers::intel::{IntelLayer, WINDOWS_INTEL, WINDOWS_INTEL_32E, WINDOWS_INTEL_PAE};
 use crate::framework::layers::DataLayer;
-use crate::framework::symbols::intermed::{create_table, SymbolFinder};
+use crate::framework::layers::intel::{
+    IntelLayer, WINDOWS_INTEL, WINDOWS_INTEL_32E, WINDOWS_INTEL_PAE,
+};
+use crate::framework::symbols::intermed::{SymbolFinder, create_table};
 
 const PAGE_SIZE: usize = 0x1000;
 
@@ -340,7 +342,10 @@ pub fn find_dtb(context: &Arc<Context>, layer_name: &str) -> Result<Option<(u64,
                 continue;
             };
             let probe = crate::framework::layers::intel::IntelLayer::new(
-                "IntelHelper", layer_name, dtb, config,
+                "IntelHelper",
+                layer_name,
+                dtb,
+                config,
             );
             if !looks_like_windows(context, &probe) {
                 log::debug!(
@@ -416,9 +421,8 @@ pub(super) fn detect_with_layer(
         });
     // A known base still has to say which paging it is for, and one that
     // matches none of them is not believed.
-    let declared = known.and_then(|dtb| {
-        paging_at(context, physical_layer, dtb).map(|kind| (dtb, kind))
-    });
+    let declared =
+        known.and_then(|dtb| paging_at(context, physical_layer, dtb).map(|kind| (dtb, kind)));
 
     let found = match declared {
         Some(found) => Some(found),
@@ -438,7 +442,12 @@ pub(super) fn detect_with_layer(
         Some(layer) => layer.to_string(),
         None => {
             let name = context.layers.free_name("layer_name");
-            context.layers.add(Arc::new(IntelLayer::new(&name, physical_layer, dtb, config)));
+            context.layers.add(Arc::new(IntelLayer::new(
+                &name,
+                physical_layer,
+                dtb,
+                config,
+            )));
             name
         }
     };
@@ -490,9 +499,13 @@ pub(super) fn detect_with_layer(
 
     let identity = found.candidate.symbol_file_name();
     let directory = found.candidate.symbol_directory();
-    let cached = cached_isf_path(&found.candidate).ok().filter(|path| path.is_file())
+    let cached = cached_isf_path(&found.candidate)
+        .ok()
+        .filter(|path| path.is_file())
         .map(crate::framework::symbols::intermed::SymbolLocation::File);
-    let local = finder.candidates(&directory, &identity).chain(cached)
+    let local = finder
+        .candidates(&directory, &identity)
+        .chain(cached)
         .find_map(|location| match location.load() {
             Ok(file) => Some((location, file)),
             Err(error) => {
@@ -502,7 +515,10 @@ pub(super) fn detect_with_layer(
         });
     let symbols = match local {
         Some(symbols) => Ok(symbols),
-        None => build_symbols(&found.candidate, crate::framework::cache::offline_for(context)),
+        None => build_symbols(
+            &found.candidate,
+            crate::framework::cache::offline_for(context),
+        ),
     };
     let (location, file) = match symbols {
         Ok(symbols) => symbols,
@@ -515,7 +531,10 @@ pub(super) fn detect_with_layer(
             }));
         }
     };
-    log::info!("Matched kernel {identity} to symbols at {}", location.display());
+    log::info!(
+        "Matched kernel {identity} to symbols at {}",
+        location.display()
+    );
 
     let started = std::time::Instant::now();
     let table_name = context.symbol_space.free_table_name("symbol_table_name");
@@ -533,32 +552,43 @@ pub(super) fn detect_with_layer(
         &layer_name,
         found.virtual_offset,
     ));
-    log::info!(
-        "Windows kernel module built at {:#x}",
-        found.virtual_offset
-    );
+    log::info!("Windows kernel module built at {:#x}", found.virtual_offset);
 
     // Write down where the kernel was, so the next run over the same file
-    // looks there first. A run that only confirmed what was already written
-    // has nothing to add.
-    let already_known = remembered.as_ref().is_some_and(|facts| {
-        facts.kernel_offset == found.virtual_offset
-            && facts.banner_offset == found.candidate.signature_offset
-            && facts.dtb == dtb
-            && facts.banner == identity
-    });
-    if let Some(image_identity) = context
+    // looks there first. A discovery method can report a record at a physical
+    // address while the kernel base is virtual, and only a record the virtual
+    // layer's image owns can be checked when the image is reopened. A run that
+    // only confirmed what was already written has nothing to add.
+    let mapped = pdbscan::kernel_at(context, &layer_name, found.virtual_offset)
+        .filter(|mapped| mapped.candidate.symbol_file_name() == identity);
+    let record_offset = mapped
+        .as_ref()
+        .map(|mapped| mapped.candidate.signature_offset);
+    // Only the mapped check can be repeated when the image is reopened, so it is
+    // what gets compared and written.
+    let already_known = match (remembered.as_ref(), mapped) {
+        (Some(facts), Some(mapped)) => {
+            facts.kernel_offset == found.virtual_offset
+                && facts.banner_offset == mapped.candidate.signature_offset
+                && facts.dtb == dtb
+                && facts.banner == identity
+        }
+        _ => false,
+    };
+    if let Some((image_identity, record_offset)) = context
         .config
         .get_string("automagic.image_identity")
+        .zip(record_offset)
         .filter(|_| !already_known)
     {
         image_cache::put(
             &image_identity,
             &image_cache::ImageFacts {
                 operating_system: "windows".to_string(),
-                // Where the record naming the kernel's database was found,
-                // which is what makes confirming it cheap next time.
-                banner_offset: found.candidate.signature_offset,
+                // Where the virtual layer confirms the record naming the
+                // kernel's database, which is what makes checking it cheap
+                // next time.
+                banner_offset: record_offset,
                 banner: identity.clone(),
                 symbols: location.display(),
                 task_offset: 0,
@@ -741,21 +771,167 @@ mod tests {
         let page = self_referential_page(0, 0x1ED, 8);
         assert_eq!(TEST_64.check(&page, 0), None);
     }
+
+    /// Run detection twice over one image whose virtual layer maps physical
+    /// 0x4000 at 0x8000_4000 and 0x5000 at 0x8000_5000. `headers` adds a PE
+    /// image whose debug directory names the record at RVA 0x1100.
+    fn detect_twice(
+        identity: &str,
+        headers: bool,
+    ) -> (
+        Vec<(
+            String,
+            Option<Arc<crate::framework::context::Module>>,
+            Option<u64>,
+        )>,
+        std::path::PathBuf,
+    ) {
+        use crate::framework::context::ConfigValue;
+        use crate::framework::symbols::intermed::SymbolFinder;
+        use std::path::PathBuf;
+
+        fn put_u32(memory: &mut [u8], offset: usize, value: u32) {
+            memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let record = b"RSDS0123456789abcdef\x01\0\0\0ntkrnlmp.pdb\0";
+        let mut memory = vec![0; 0x7000];
+        // A 32-bit page directory at 0x2000 maps the two pages the image and
+        // its record sit in.
+        put_u32(&mut memory, 0x2000 + 0x200 * 4, 0x3001);
+        put_u32(&mut memory, 0x3010, 0x4001);
+        put_u32(&mut memory, 0x3014, 0x5001);
+        // The self-reference the 32-bit page-directory test looks for. Bit 7
+        // is reserved in the 64-bit tests, so this page is unambiguously 32-bit.
+        put_u32(&mut memory, 0x2000 + 0x300 * 4, 0x2001);
+        put_u32(&mut memory, 0x2000 + 0x100 * 4, 0x81);
+        memory[0x4000..0x4002].copy_from_slice(b"MZ");
+        if headers {
+            // A mapped PE32 image: NT header at 0x80, debug directory at
+            // 0x800, and the record at RVA 0x1100, inside a 0x2000 image.
+            put_u32(&mut memory, 0x403C, 0x80);
+            memory[0x4080..0x4084].copy_from_slice(b"PE\0\0");
+            memory[0x4084..0x4086].copy_from_slice(&0x014Cu16.to_le_bytes());
+            memory[0x4094..0x4096].copy_from_slice(&0xE0u16.to_le_bytes());
+            let optional = 0x4098;
+            memory[optional..optional + 2].copy_from_slice(&0x10Bu16.to_le_bytes());
+            put_u32(&mut memory, optional + 56, 0x2000);
+            put_u32(&mut memory, optional + 60, 0x400);
+            put_u32(&mut memory, optional + 92, 16);
+            put_u32(&mut memory, optional + 96 + 6 * 8, 0x800);
+            put_u32(&mut memory, optional + 96 + 6 * 8 + 4, 28);
+            put_u32(&mut memory, 0x4800 + 12, 2);
+            put_u32(&mut memory, 0x4800 + 16, record.len() as u32);
+            put_u32(&mut memory, 0x4800 + 20, 0x1100);
+        }
+        memory[0x5100..0x5100 + record.len()].copy_from_slice(record);
+
+        let scratch = PathBuf::from(std::env::temp_dir()).join(format!("lazy-windows-{identity}"));
+        // A run that failed before cleaning up may have left facts from the
+        // older, physical-offset cache, so each run starts with none.
+        std::fs::remove_dir_all(&scratch).ok();
+        let symbols = scratch.join("windows").join("ntkrnlmp.pdb");
+        std::fs::create_dir_all(&symbols).unwrap();
+        std::fs::write(
+            symbols.join("33323130353437363839616263646566-1.json"),
+            r#"{"metadata":{"format":"6.2.0"},"base_types":{"pointer":{"size":4,"signed":false,"kind":"int","endian":"little"}},"user_types":{},"enums":{},"symbols":{}}"#,
+        )
+        .unwrap();
+        let previous = crate::framework::cache::directory();
+        crate::framework::cache::set(scratch.join("cache"));
+
+        let finder = SymbolFinder::new(vec![scratch.clone()]);
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let context = Arc::new(Context::new());
+            context
+                .layers
+                .add(Arc::new(BufferLayer::new("memory", memory.clone())));
+            context
+                .config
+                .set("automagic.declared_dtb", ConfigValue::Int(0x2000));
+            context.config.set(
+                "automagic.image_identity",
+                ConfigValue::Str(identity.into()),
+            );
+            let found = detect(&context, "memory", &finder).unwrap().unwrap();
+            assert!(
+                found.module_name.is_some(),
+                "the image is still identified: {:?}",
+                found.note
+            );
+            let module = context.module("kernel").ok();
+            let facts = image_cache::get(identity);
+            runs.push((
+                found.layer_name.unwrap_or_default(),
+                module,
+                facts.map(|facts| facts.banner_offset),
+            ));
+        }
+        if let Some(previous) = previous {
+            crate::framework::cache::set(previous);
+        }
+        (runs, scratch)
+    }
+
+    /// The record the cache keeps has to be an address the virtual layer can
+    /// check, not the physical offset a scan happened to report.
+    #[test]
+    fn a_record_at_a_physical_offset_is_not_cached_but_the_virtual_one_is() {
+        use std::path::PathBuf;
+
+        let (runs, scratch) = detect_twice("physical-record", true);
+        assert_eq!(runs[0].1.as_ref().unwrap().offset, 0x8000_4000);
+
+        // Discovery found the record at physical 0x5100, but the image that
+        // owns it sits at virtual 0x8000_4000, where the record is at
+        // 0x8000_5100. Only that address can be checked on the next open.
+        assert_eq!(runs[0].2, Some(0x8000_5100));
+        assert_eq!(runs[1].2, Some(0x8000_5100));
+
+        std::fs::remove_dir_all(PathBuf::from(scratch)).ok();
+    }
+
+    /// Without PE headers the independent discovery methods still find the
+    /// image, and a record that cannot be owned is not cached to fail on reopen.
+    #[test]
+    fn an_image_without_pe_headers_is_found_and_its_record_is_not_cached() {
+        use std::path::PathBuf;
+
+        let (runs, scratch) = detect_twice("unowned-record", false);
+        for (layer, module, facts) in &runs {
+            let module = module.as_ref().expect("the discovery methods find it");
+            assert_eq!(module.layer_name, *layer);
+            assert_eq!(module.offset, 0x8000_4000);
+            assert_eq!(*facts, None, "an unowned physical offset is never cached");
+        }
+        std::fs::remove_dir_all(PathBuf::from(scratch)).ok();
+    }
 }
 
 /// Build a symbol file for a kernel nothing yet describes.
 ///
 fn cached_isf_path(candidate: &pdbscan::KernelCandidate) -> Result<std::path::PathBuf> {
     crate::framework::cache::entry("windows-isf")
-        .map(|base| base.join(candidate.symbol_directory()).join(format!("{}.json", candidate.symbol_file_name())))
-        .ok_or_else(|| crate::error::VolatilityError::Other("No cache directory is available for Windows symbols".into()))
+        .map(|base| {
+            base.join(candidate.symbol_directory())
+                .join(format!("{}.json", candidate.symbol_file_name()))
+        })
+        .ok_or_else(|| {
+            crate::error::VolatilityError::Other(
+                "No cache directory is available for Windows symbols".into(),
+            )
+        })
 }
 
 /// Convert the Microsoft PDB and keep the result in the application cache.
 fn build_symbols(
     candidate: &pdbscan::KernelCandidate,
     offline: bool,
-) -> Result<(crate::framework::symbols::intermed::SymbolLocation, crate::framework::symbols::isf::IsfFile)> {
+) -> Result<(
+    crate::framework::symbols::intermed::SymbolLocation,
+    crate::framework::symbols::isf::IsfFile,
+)> {
     use crate::framework::symbols::intermed::SymbolLocation;
     use crate::framework::symbols::windows::{pdb, pdbconv};
 

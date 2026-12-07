@@ -194,8 +194,7 @@ mod tests {
 
         let optional = coff + 20;
         data[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
-        data[optional + 24..optional + 32]
-            .copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        data[optional + 24..optional + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
         data[optional + 56..optional + 60].copy_from_slice(&0x50000u32.to_le_bytes());
         data
     }
@@ -233,43 +232,79 @@ pub struct VersionInfo {
 #[allow(dead_code)]
 const VS_FIXEDFILEINFO_SIGNATURE: u32 = 0xFEEF_04BD;
 
-/// Where an image keeps its debug records, as an address relative to its base
-/// and a length.
+/// Where an image keeps its debug records, and how large the image claims to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebugDirectory {
+    pub size_of_image: u32,
+    /// The directory's address relative to the image base.
+    pub address: u32,
+    /// The directory's length, which the entries themselves are read within.
+    pub size: u32,
+}
+
+/// Read the debug directory an image declares.
 ///
-/// Only a directory the image's own headers describe is returned, and that
-/// directory has to end inside the image.
-pub fn debug_directory(headers: &[u8]) -> Option<(u32, u32)> {
-    let nt_offset = read_u32(headers, E_LFANEW_OFFSET).ok()? as usize;
-    if headers.get(nt_offset..nt_offset + 4)? != NT_MAGIC {
+/// `read` fetches `length` bytes at `offset`, both relative to the image base,
+/// so only the declared bytes are requested: an NT header can sit past the
+/// fixed DOS-header window. The optional header must lie wholly inside
+/// `SizeOfHeaders` and be long enough to hold the debug slot, and the directory
+/// it names must end inside the image.
+pub fn debug_directory(
+    mut read: impl FnMut(u64, usize) -> Option<Vec<u8>>,
+) -> Option<DebugDirectory> {
+    const DOS_HEADER_SIZE: usize = 0x40;
+    const NT_FILE_HEADER_SIZE: usize = 24;
+    const OPTIONAL_PREFIX_SIZE: usize = 64;
+    const DEBUG_SLOT: u64 = 6;
+
+    let dos = read(0, DOS_HEADER_SIZE)?;
+    if dos.get(..2)? != DOS_MAGIC.as_slice() {
         return None;
     }
-    let coff = nt_offset + 4;
-    let optional_size = read_u16(headers, coff + 16).ok()? as usize;
-    let optional = coff + 20;
-    let magic = read_u16(headers, optional).ok()?;
-    // The optional header's own length has to reach the directory table, and
-    // the form of it decides where that table starts.
-    let directories = match magic {
-        0x10B if optional_size >= 224 => optional + 96,
-        0x20B if optional_size >= 240 => optional + 112,
+    let nt_offset = read_u32(&dos, E_LFANEW_OFFSET).ok()? as u64;
+    if nt_offset < DOS_HEADER_SIZE as u64 {
+        return None;
+    }
+    let nt = read(nt_offset, NT_FILE_HEADER_SIZE)?;
+    if nt.get(..4)? != NT_MAGIC.as_slice() {
+        return None;
+    }
+    let optional_size = read_u16(&nt, 20).ok()? as u64;
+    if optional_size < OPTIONAL_PREFIX_SIZE as u64 {
+        return None;
+    }
+    let optional = nt_offset.checked_add(NT_FILE_HEADER_SIZE as u64)?;
+    let heading = read(optional, OPTIONAL_PREFIX_SIZE)?;
+    let directories = match read_u16(&heading, 0).ok()? {
+        0x10B => 96,
+        0x20B => 112,
         _ => return None,
     };
-    // NumberOfRvaAndSizes sits just before the table; without a debug entry
-    // there is nothing to read.
-    if read_u32(headers, directories - 4).ok()? <= 6 {
+    let debug_slot = directories + DEBUG_SLOT * 8;
+    let size_of_image = read_u32(&heading, 56).ok()?;
+    let size_of_headers = read_u32(&heading, 60).ok()?;
+    if optional_size < debug_slot + 8
+        || optional.checked_add(optional_size)? > u64::from(size_of_headers)
+        || size_of_headers > size_of_image
+    {
         return None;
     }
-    let size_of_image = read_u32(headers, optional + 56).ok()?;
-    // The headers have to be at least the bytes this parser reads.
-    if read_u32(headers, optional + 60).ok()? < 0x200 {
+    // NumberOfRvaAndSizes sits just before the table.
+    let count = read(optional.checked_add(directories - 4)?, 4)?;
+    if u64::from(read_u32(&count, 0).ok()?) <= DEBUG_SLOT {
         return None;
     }
-    let address = read_u32(headers, directories + 6 * 8).ok()?;
-    let size = read_u32(headers, directories + 6 * 8 + 4).ok()?;
+    let entry = read(optional.checked_add(debug_slot)?, 8)?;
+    let address = read_u32(&entry, 0).ok()?;
+    let size = read_u32(&entry, 4).ok()?;
     if address == 0 || size == 0 || address.checked_add(size)? > size_of_image {
         return None;
     }
-    Some((address, size))
+    Some(DebugDirectory {
+        size_of_image,
+        address,
+        size,
+    })
 }
 
 /// The debug entries a directory holds, in order, each 28 bytes.
@@ -577,7 +612,11 @@ pub fn imports(data: &[u8]) -> Option<Vec<Import>> {
             };
 
             // The top bit marks an import by ordinal rather than by name.
-            let ordinal_flag = if header.is_64bit { 1u64 << 63 } else { 1u64 << 31 };
+            let ordinal_flag = if header.is_64bit {
+                1u64 << 63
+            } else {
+                1u64 << 31
+            };
             let (function, ordinal) = if name_value & ordinal_flag != 0 {
                 (None, (name_value & 0xFFFF) as u16)
             } else {
@@ -740,7 +779,9 @@ pub fn reconstruct(
         ));
     }
     let nt_offset = read_u32(&headers, E_LFANEW_OFFSET)? as usize;
-    let nt_headers = context.layers.read(layer, base + nt_offset as u64, 0x200, false)?;
+    let nt_headers = context
+        .layers
+        .read(layer, base + nt_offset as u64, 0x200, false)?;
     if read_u32(&nt_headers, 0)? != 0x4550 {
         return Err(VolatilityError::Other(
             "NT header signature is not valid".to_string(),
@@ -776,7 +817,11 @@ pub fn reconstruct(
     // the addresses everything else reports.
     let image_base_offset = nt_offset + optional + if is_64bit { 24 } else { 28 };
     let member_size = if is_64bit { 8 } else { 4 };
-    let fits = if is_64bit { true } else { base <= u32::MAX as u64 };
+    let fits = if is_64bit {
+        true
+    } else {
+        base <= u32::MAX as u64
+    };
     if fits {
         if let Some(slot) = data.get_mut(image_base_offset..image_base_offset + member_size) {
             slot.copy_from_slice(&base.to_le_bytes()[..member_size]);

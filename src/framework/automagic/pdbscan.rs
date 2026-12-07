@@ -28,9 +28,9 @@ use std::sync::Arc;
 
 use crate::error::Result;
 use crate::framework::context::Context;
-use crate::framework::layers::intel::IntelLayer;
-use crate::framework::layers::scanners::{scan_layer, BytesScanner, RegExScanner};
 use crate::framework::layers::DataLayer;
+use crate::framework::layers::intel::IntelLayer;
+use crate::framework::layers::scanners::{BytesScanner, RegExScanner, scan_layer};
 use crate::framework::symbols::windows::pe;
 
 /// The names a Windows kernel's PDB may go by.
@@ -299,11 +299,7 @@ pub fn find_kernel(
 }
 
 /// Whether a candidate address really holds a kernel, and which one.
-pub fn kernel_at(
-    context: &Arc<Context>,
-    virtual_layer: &str,
-    address: u64,
-) -> Option<ValidKernel> {
+pub fn kernel_at(context: &Arc<Context>, virtual_layer: &str, address: u64) -> Option<ValidKernel> {
     check_kernel_offset(context, virtual_layer, address)
 }
 
@@ -360,13 +356,15 @@ fn at_valid_image(
     }
 
     // The image's headers are read, then only the directory they name, then
-    // only the records that directory names, each bounded by what the previous
-    // read declared.
-    let headers = layer.read(&context.layers, address, 0x200, false).ok()?;
-    let image_end = address.checked_add(pe::parse(&headers).ok()?.size_of_image as u64)?;
-    let (directory, length) = pe::debug_directory(&headers)?;
-    let length = (length as u64).min(MAX_DEBUG_ENTRIES as u64 * 28);
-    let directory_offset = address.checked_add(directory as u64)?;
+    // only the records that directory names, each read at the offset and
+    // length the previous one declared.
+    let directory = pe::debug_directory(|offset, length| {
+        let at = address.checked_add(offset)?;
+        layer.read(&context.layers, at, length, false).ok()
+    })?;
+    let image_end = address.checked_add(directory.size_of_image as u64)?;
+    let length = (directory.size as u64).min(MAX_DEBUG_ENTRIES as u64 * 28);
+    let directory_offset = address.checked_add(directory.address as u64)?;
     let directory = layer
         .read(&context.layers, directory_offset, length as usize, true)
         .ok()?;
@@ -378,16 +376,21 @@ fn at_valid_image(
         {
             continue;
         }
-        let size = (entry.size_of_data as usize).min(MAX_CODEVIEW_SIZE);
         let Some(record_offset) = address.checked_add(entry.address_of_raw_data as u64) else {
             continue;
         };
+        // The whole record the entry declares has to lie inside the image,
+        // even though only its head is read: a size that runs past the end
+        // says the directory cannot be describing this image.
         if record_offset
-            .checked_add(size as u64)
+            .checked_add(entry.size_of_data as u64)
             .is_none_or(|end| end > image_end)
         {
             continue;
         }
+        // The entry's own length is what bounds the name's terminator, so a
+        // zero-padded direct read cannot lend one the record does not hold.
+        let size = (entry.size_of_data as usize).min(MAX_CODEVIEW_SIZE);
         let Ok(record) = layer.read(&context.layers, record_offset, size, true) else {
             continue;
         };
@@ -634,7 +637,10 @@ mod tests {
         assert_eq!(record.guid, "89284D0CA6ACC8274B9A44BD5AF9290B");
         assert_eq!(record.age, 1);
         assert_eq!(record.pdb_name, "ntkrnlmp.pdb");
-        assert_eq!(record.symbol_file_name(), "89284D0CA6ACC8274B9A44BD5AF9290B-1");
+        assert_eq!(
+            record.symbol_file_name(),
+            "89284D0CA6ACC8274B9A44BD5AF9290B-1"
+        );
         assert_eq!(record.symbol_directory(), "windows/ntkrnlmp.pdb");
     }
 
@@ -772,6 +778,56 @@ mod tests {
     }
 
     #[test]
+    fn rejects_an_oversized_codeview_record_with_a_readable_prefix() {
+        let mut data = vec![0; 0x4000];
+        let image = &mut data[0x1000..];
+        mapped_pe(image, true, 1);
+        codeview(image, 0, 0x2B00, KERNEL_RECORD);
+        put_u32(image, DEBUG_TABLE + 16, u32::MAX);
+
+        assert!(kernel_at(&memory(data), "memory", 0x1000).is_none());
+    }
+
+    #[test]
+    fn reads_the_debug_slot_past_the_first_0x200_header_bytes() {
+        let mut data = vec![0; 0x4000];
+        let image = &mut data[0x1000..];
+        mapped_pe(image, true, 1);
+        image.copy_within(0x80..0x188, 0x180);
+        image[0x80..0x180].fill(0);
+        put_u32(image, 0x3C, 0x180);
+        put_u32(image, OPTIONAL_HEADER + 0x100 + 60, 0x400);
+        codeview(image, 0, 0x2000, KERNEL_RECORD);
+
+        let found = kernel_at(&memory(data), "memory", 0x1000).unwrap();
+        assert_eq!(found.candidate.signature_offset, 0x3000);
+    }
+
+    #[test]
+    fn reads_a_pe32_plus_optional_header_with_exactly_seven_directories() {
+        let mut data = vec![0; 0x4000];
+        let image = &mut data[0x1000..];
+        mapped_pe(image, true, 1);
+        image[0x94..0x96].copy_from_slice(&0xA8u16.to_le_bytes());
+        put_u32(image, OPTIONAL_HEADER + 108, 7);
+        codeview(image, 0, 0x2000, KERNEL_RECORD);
+
+        let found = kernel_at(&memory(data), "memory", 0x1000).unwrap();
+        assert_eq!(found.candidate.signature_offset, 0x3000);
+    }
+
+    #[test]
+    fn rejects_an_optional_header_extending_past_size_of_headers() {
+        let mut data = vec![0; 0x4000];
+        let image = &mut data[0x1000..];
+        mapped_pe(image, true, 1);
+        image[0x94..0x96].copy_from_slice(&0x170u16.to_le_bytes());
+        codeview(image, 0, 0x2000, KERNEL_RECORD);
+
+        assert!(kernel_at(&memory(data), "memory", 0x1000).is_none());
+    }
+
+    #[test]
     fn skips_unusable_debug_entries_before_a_valid_codeview_record() {
         let mut data = vec![0; 0x4000];
         let image = &mut data[0x1000..];
@@ -809,8 +865,16 @@ mod tests {
             let parsed = crate::framework::symbols::windows::pe::parse(image).unwrap();
             assert_eq!(parsed.image_base, tail, "PE32+ = {pe32_plus}");
             assert_eq!(
-                crate::framework::symbols::windows::pe::debug_directory(image),
-                Some((DEBUG_TABLE as u32, 56))
+                crate::framework::symbols::windows::pe::debug_directory(|at, length| {
+                    image
+                        .get(at as usize..at as usize + length)
+                        .map(<[u8]>::to_vec)
+                }),
+                Some(pe::DebugDirectory {
+                    size_of_image: 0x3000,
+                    address: DEBUG_TABLE as u32,
+                    size: 56,
+                })
             );
         }
     }

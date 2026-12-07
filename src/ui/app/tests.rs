@@ -224,6 +224,21 @@ fn results_retry_keeps_a_live_option_edit_and_clears_the_missing_kernel_result_o
         memory[offset..offset + 4].copy_from_slice(&entry.to_le_bytes());
     }
     memory[0x3000..0x3002].copy_from_slice(b"MZ");
+    // The image's own headers, whose debug directory names the record at RVA
+    // 0x100, so a retry can confirm the record it cached.
+    memory[0x303c..0x3040].copy_from_slice(&0x40u32.to_le_bytes());
+    memory[0x3040..0x3044].copy_from_slice(b"PE\0\0");
+    memory[0x3054..0x3056].copy_from_slice(&0xE0u16.to_le_bytes());
+    memory[0x3058..0x305A].copy_from_slice(&0x10Bu16.to_le_bytes());
+    memory[0x3058 + 56..0x3058 + 60].copy_from_slice(&0x1000u32.to_le_bytes());
+    memory[0x3058 + 60..0x3058 + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    memory[0x3058 + 92..0x3058 + 96].copy_from_slice(&16u32.to_le_bytes());
+    memory[0x3058 + 96 + 48..0x3058 + 96 + 52].copy_from_slice(&0x400u32.to_le_bytes());
+    memory[0x3058 + 96 + 52..0x3058 + 96 + 56].copy_from_slice(&28u32.to_le_bytes());
+    memory[0x3400 + 12..0x3400 + 16].copy_from_slice(&2u32.to_le_bytes());
+    memory[0x3400 + 16..0x3400 + 20].copy_from_slice(&37u32.to_le_bytes());
+    memory[0x3400 + 20..0x3400 + 24].copy_from_slice(&0x100u32.to_le_bytes());
+    memory[0x3400 + 24..0x3400 + 28].copy_from_slice(&0x100u32.to_le_bytes());
     memory[0x3100..0x3104].copy_from_slice(b"RSDS");
     memory[0x3104..0x3114].fill(0xe9);
     memory[0x3114..0x3118].copy_from_slice(&1u32.to_le_bytes());
@@ -285,6 +300,14 @@ fn results_retry_keeps_a_live_option_edit_and_clears_the_missing_kernel_result_o
     press(&mut app, KeyCode::Char('r'));
     assert!(app.session.is_none());
     tick_until(&mut app, |app| app.session.is_some());
+    // The retry caches the record's address in the mapped image, which is the
+    // one the next open can check, not the physical offset discovery saw.
+    let identity =
+        crate::framework::automagic::image_cache::identity(&directory.join("capture.raw")).unwrap();
+    assert_eq!(
+        crate::framework::automagic::image_cache::get(&identity).map(|facts| facts.banner_offset),
+        Some(0x8000_3100)
+    );
     assert!(app.startup.has_symbols, "{}", app.startup.details());
     assert_eq!(app.startup.os, OperatingSystem::Windows);
     assert!(app.result_error.is_none());
