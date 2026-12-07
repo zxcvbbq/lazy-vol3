@@ -780,10 +780,10 @@ mod tests {
     }
 
     /// Run detection twice over one image whose virtual layer maps physical
-    /// 0x4000 at 0x8000_4000 and 0x5000 at 0x8000_5000. `headers` adds a PE
-    /// image whose debug directory names the record at RVA 0x1100, and
-    /// `basename` is what the record at physical 0x5100 names: the fallback
-    /// discovery reads that one, the mapped page reads what the directory says.
+    /// 0x5000 at 0x8000_5000. `headers` adds a PE image whose debug directory
+    /// names the record at RVA 0x1100, and `basename` is what the record at
+    /// physical 0x5100 names: the scan reads that one, the mapped page reads
+    /// what the directory says.
     fn detect_twice(
         identity: &str,
         headers: bool,
@@ -811,8 +811,8 @@ mod tests {
         let fallback = record(basename);
         let mapped = record("ntkrnlmp.pdb");
         let mut memory = vec![0; 0x7000];
-        // A 32-bit page directory at 0x2000 maps the two pages the image and
-        // its record sit in.
+        // A 32-bit page directory at 0x2000 maps the image's page (0x4000) and
+        // the record's mapped page (0x5000).
         put_u32(&mut memory, 0x2000 + 0x200 * 4, 0x3001);
         put_u32(&mut memory, 0x3010, 0x4001);
         put_u32(&mut memory, 0x3014, 0x5001);
@@ -866,6 +866,10 @@ mod tests {
                 context
                     .config
                     .set("automagic.declared_dtb", ConfigValue::Int(0x2000));
+                // A regressed guard must never reach the symbol server.
+                context
+                    .config
+                    .set("automagic.offline", ConfigValue::Bool(true));
                 context.config.set(
                     "automagic.image_identity",
                     ConfigValue::Str(identity.into()),
@@ -892,8 +896,8 @@ mod tests {
         let (runs, scratch) = detect_twice("physical-record", true, "ntkrnlmp.pdb");
         assert_eq!(runs[0].1.as_ref().unwrap().offset, 0x8000_4000);
 
-        // Discovery found the record at physical 0x5100, but the image that
-        // owns it sits at virtual 0x8000_4000, where the record is at
+        // A scan found the record at physical 0x5100, but the image that owns
+        // it sits at virtual 0x8000_4000, where the mapped record is at
         // 0x8000_5100. Only that address can be checked on the next open.
         assert_eq!(
             runs[0].2.as_ref().map(|facts| facts.banner_offset),
@@ -915,9 +919,14 @@ mod tests {
         use std::path::PathBuf;
 
         let (runs, scratch) = detect_twice("mismatched-pdb", true, "ntoskrnl.pdb");
-        assert_eq!(runs[0].1.as_ref().unwrap().offset, 0x8000_4000);
-        assert!(runs[0].2.is_none(), "a mismatched basename is not cached");
-        assert!(runs[1].2.is_none());
+        for (_, module, facts) in &runs {
+            let module = module.as_ref().expect("the image is still registered");
+            assert_eq!(module.offset, 0x8000_4000);
+            assert!(
+                facts.is_none(),
+                "a record naming another PDB is never cached"
+            );
+        }
 
         std::fs::remove_dir_all(PathBuf::from(scratch)).ok();
     }
