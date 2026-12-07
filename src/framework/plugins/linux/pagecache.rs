@@ -19,6 +19,7 @@ use crate::framework::renderers::{Column, ColumnType, TreeGrid, Value};
 use crate::framework::symbols::linux::{
     mount_points, path_for_mount, read_qstr, walk_hlist, xarray_entries,
 };
+use crate::framework::tar::{Archive, write_compressed};
 
 /// Lists files from memory
 pub struct Files;
@@ -618,7 +619,7 @@ impl Plugin for InodePages {
             // shared structure and is not part of this one.
             if page.mapping != inode.member("i_mapping").and_then(|m| m.pointer_value()).unwrap_or(0)
             {
-                log::warn!(
+                log::trace!(
                     "Cached page at {:#x} has a mismatched address space with the inode. \
                      Skipping page",
                     page.virtual_address
@@ -710,7 +711,7 @@ fn write_inode_contents(
         let start = page.index * PAGE_SIZE;
         let length = (size.saturating_sub(start)).min(content.len() as u64);
         if start >= size || start + length > size {
-            log::error!(
+            log::trace!(
                 "Page out of file bounds: inode 0x{:x}, inode size {size}, page index {}",
                 inode.offset(),
                 page.index
@@ -858,6 +859,50 @@ mod tests {
 
         let object = context.object("vmlinux!page", "kernel", 0).unwrap();
         (context, object)
+    }
+
+    #[test]
+    fn recover_fs_reports_output_open_failure() {
+        use super::{Configuration, Plugin, RecoverFs};
+        use crate::error::VolatilityError;
+        use crate::framework::plugins::with_run_output;
+
+        let (context, _) = page_object_with_types(
+            r#""task_struct": {"kind": "struct", "size": 16, "fields": {
+                    "tasks": {"offset": 0, "type": {"kind": "struct", "name": "list_head"}}
+                }},
+                "list_head": {"kind": "struct", "size": 16, "fields": {
+                    "next": {"offset": 0, "type": {"kind": "pointer", "subtype": {"kind": "struct", "name": "list_head"}}},
+                    "prev": {"offset": 8, "type": {"kind": "pointer", "subtype": {"kind": "struct", "name": "list_head"}}}
+                }},"#,
+            "{}",
+            &[],
+        );
+        let module = context.module("kernel").unwrap();
+        let table = context
+            .symbol_space
+            .table(&module.symbol_table_name)
+            .unwrap();
+        // A valid empty task list isolates the output error.
+        let mut isf = table.isf().clone();
+        isf.symbols.insert(
+            "init_task".into(),
+            crate::framework::symbols::isf::SymbolEntry {
+                address: 0,
+                linkage_name: None,
+                type_descriptor: None,
+                constant_data: None,
+            },
+        );
+        context.add_symbol_table(Arc::new(SymbolTable::new(
+            "vmlinux",
+            isf,
+            x64_native_table(),
+        )));
+        let (result, _) = with_run_output(std::env::current_exe().unwrap(), || {
+            RecoverFs.run(context, &Configuration::new())
+        });
+        assert!(matches!(result, Err(VolatilityError::Io(_))), "{result:?}");
     }
 
     #[test]
@@ -1102,23 +1147,39 @@ impl Plugin for RecoverFs {
 
     fn run(&self, context: Arc<Context>, config: &Configuration) -> Result<TreeGrid> {
         let kernel = kernel_module(&context, config)?;
-        let mut grid = TreeGrid::new(self.columns());
-        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut prefixes: std::collections::HashSet<String> = std::collections::HashSet::new();
         let tmpfs_only = config.get_bool("tmpfs_only").unwrap_or(false);
         let format = config
             .get_string("compression_format")
             .unwrap_or_else(|| "gz".to_string());
+        let name = format!("recovered_fs.tar.{format}");
+        write_compressed(
+            &format,
+            || crate::framework::plugins::open_extracted(&name).map(|(_, file)| file),
+            |archive| self.recover(&context, &kernel, tmpfs_only, archive),
+        )
+    }
+}
+
+impl RecoverFs {
+    fn recover(
+        &self,
+        context: &Arc<Context>,
+        kernel: &Module,
+        tmpfs_only: bool,
+        archive: &mut Archive<'_>,
+    ) -> Result<TreeGrid> {
+        let mut grid = TreeGrid::new(self.columns());
+        let mut visited: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut prefixes: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         // Everything recovered goes into one archive, with a single timestamp
         // so the tree carries the time of the run rather than of the capture.
-        let mut archive = crate::framework::tar::Archive::new();
         let mtime = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|since| since.as_secs_f64())
             .unwrap_or(0.0);
 
-        for entry in cached_inodes(&context, &kernel, false)? {
+        for entry in cached_inodes(context, kernel, false)? {
             let mode = entry
                 .inode
                 .member("i_mode")
@@ -1159,7 +1220,7 @@ impl Plugin for RecoverFs {
                 continue;
             }
             if prefixes.insert(prefix.clone()) {
-                archive.directory(&prefix, 0o755, mtime);
+                archive.directory(&prefix, 0o755, mtime)?;
             }
 
             // A regular file contributes as much of itself as the cache still
@@ -1168,12 +1229,12 @@ impl Plugin for RecoverFs {
             let mut target = None;
             let recovered = match mode {
                 0x8000 => {
-                    let contents = recovered_contents(&context, &kernel, &entry.inode);
-                    archive.file(&prefixed, 0o444, mtime, &contents);
+                    let contents = recovered_contents(context, kernel, &entry.inode);
+                    archive.file(&prefixed, 0o444, mtime, &contents)?;
                     Value::int(contents.len() as i64)
                 }
                 0x4000 => {
-                    archive.directory(&prefixed, 0o755, mtime);
+                    archive.directory(&prefixed, 0o755, mtime)?;
                     Value::not_applicable()
                 }
                 // A symlink with no readable target cannot be written out at
@@ -1194,7 +1255,7 @@ impl Plugin for RecoverFs {
                         &relative_target(&entry.path, &destination),
                         0o444,
                         mtime,
-                    );
+                    )?;
                     target = Some(destination);
                     Value::not_applicable()
                 }
@@ -1209,15 +1270,6 @@ impl Plugin for RecoverFs {
             grid.push(0, values)?;
         }
 
-        let name = format!("recovered_fs.tar.{format}");
-        match compress(&archive.finish(), &format) {
-            Some(data) => {
-                if let Err(error) = crate::framework::plugins::write_extracted(&name, &data) {
-                    log::error!("Unable to write to file ({name}): {error}");
-                }
-            }
-            None => log::error!("Unknown compression format {format}"),
-        }
         Ok(grid)
     }
 }
@@ -1243,33 +1295,6 @@ fn relative_target(source: &str, destination: &str) -> String {
     }
     path.push_str(absolute);
     path
-}
-
-/// Compress the archive the way the chosen format asks for.
-fn compress(data: &[u8], format: &str) -> Option<Vec<u8>> {
-    use std::io::Write;
-    match format {
-        "gz" => {
-            let mut encoder = flate2::write::GzEncoder::new(
-                Vec::new(),
-                flate2::Compression::new(9),
-            );
-            encoder.write_all(data).ok()?;
-            encoder.finish().ok()
-        }
-        "bz2" => {
-            let mut encoder =
-                bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(9));
-            encoder.write_all(data).ok()?;
-            encoder.finish().ok()
-        }
-        "xz" => {
-            let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
-            encoder.write_all(data).ok()?;
-            encoder.finish().ok()
-        }
-        _ => None,
-    }
 }
 
 /// The contents of a file, as far as the page cache still holds them.

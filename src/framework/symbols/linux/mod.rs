@@ -150,6 +150,23 @@ impl Task {
         Ok(Some(mm.dereference()?))
     }
 
+    /// The pointer width of this task, which may be a 32-bit compat process.
+    pub fn user_pointer_size(&self, kernel_pointer_size: usize) -> usize {
+        let task_size = self
+            .mm()
+            .ok()
+            .flatten()
+            .filter(Object::is_readable)
+            .and_then(|mm| mm.member("task_size").ok()?.as_u64().ok());
+        // The smallest real 32-bit TASK_SIZE is ARM's 1 GiB split minus 16 MiB;
+        // the largest is exactly 4 GiB for arm64 compat tasks.
+        match task_size {
+            Some(0x3F00_0000..=0x1_0000_0000) => 4,
+            Some(size) if size > 0x1_0000_0000 => 8,
+            _ => kernel_pointer_size,
+        }
+    }
+
     /// Whether this is a kernel thread, which has no user address space.
     pub fn is_kernel_thread(&self) -> bool {
         matches!(self.mm(), Ok(None))
@@ -3441,10 +3458,9 @@ pub fn taint_letters(
                 ) else {
                     break;
                 };
-                let (Ok(true_char), Ok(false_char), Ok(module)) = (
+                let (Ok(true_char), Ok(false_char)) = (
                     flag.member("c_true").and_then(|value| value.as_u64()),
                     flag.member("c_false").and_then(|value| value.as_u64()),
-                    flag.member("module").and_then(|value| value.as_u64()),
                 ) else {
                     break;
                 };
@@ -3452,8 +3468,13 @@ pub fn taint_letters(
                 if true_char == 0 && false_char == 0 {
                     break;
                 }
-                if is_module && module == 0 {
-                    continue;
+                // New kernels dropped `module`; only older layouts filter on it.
+                if is_module && flag.has_member("module") {
+                    match flag.member("module").and_then(|value| value.as_bool()) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(_) => break,
+                    }
                 }
                 let (Some(marked), Some(unmarked)) = (
                     char::from_u32(true_char as u32),
@@ -3533,16 +3554,50 @@ fn taint_is_known(letter: char) -> bool {
 
 #[cfg(test)]
 mod taint_tests {
-    use super::{describe_taint, taint_is_known, TAINT_FLAGS};
+    use super::*;
+    use crate::framework::layers::physical::BufferLayer;
+    use crate::framework::symbols::{intermed::create_table, isf::IsfFile};
+    use serde_json::json;
+
+    fn kernel_taint_letters(embedded: Option<bool>, taints: u64, is_module: bool) -> String {
+        let mut isf = json!({"metadata": {"format": "6.2.0"}});
+        let mut bytes = Vec::new();
+        if let Some(has_module) = embedded {
+            let byte = |offset| json!({"offset": offset, "type": {"kind": "base", "name": "unsigned char"}});
+            let mut fields = json!({"c_true": byte(0), "c_false": byte(1)});
+            if has_module {
+                fields["module"] = byte(2);
+                bytes.extend_from_slice(b"PG\x01FW\x00O \x01");
+            } else {
+                bytes.extend_from_slice(b"PGFWO ");
+            }
+            isf["user_types"] = json!({"taint_flag": {"kind": "struct", "size": if has_module { 3 } else { 2 }, "fields": fields}});
+            isf["symbols"] = json!({"taint_flags": {"address": 0, "type": {
+                "kind": "array", "count": 3, "subtype": {"kind": "struct", "name": "taint_flag"}
+            }}});
+        }
+        // Leave readable zeroes after the table, not a partial address mask.
+        bytes.resize(16, 0);
+        let context = Arc::new(Context::new());
+        context.add_symbol_table(create_table("vmlinux", IsfFile::from_value(&isf).unwrap()));
+        context
+            .layers
+            .add(Arc::new(BufferLayer::new("kernel", bytes)));
+        let kernel = Module::new("kernel", "vmlinux", "kernel", 0).with_absolute_addresses(true);
+        taint_letters(&context, &kernel, taints, is_module)
+    }
 
     /// The letters a module is told apart by, for a set of taints.
     fn module_letters(taints: u64) -> String {
-        TAINT_FLAGS
-            .iter()
-            .filter(|(_, _, module, _)| *module)
-            .filter(|(shift, _, _, _)| taints & shift != 0)
-            .map(|(_, letter, _, _)| *letter)
-            .collect()
+        kernel_taint_letters(None, taints, true)
+    }
+
+    #[test]
+    fn embedded_taint_flags_filter_modules_only_when_the_field_exists() {
+        assert_eq!(kernel_taint_letters(Some(true), 0b110, true), "GO");
+        assert_eq!(kernel_taint_letters(Some(true), 0b110, false), "GFO");
+        assert_eq!(kernel_taint_letters(Some(false), 0b110, true), "GFO");
+        assert_eq!(kernel_taint_letters(Some(false), 0b100, false), "GWO");
     }
 
     /// The letters spelled out the way `taints_described` spells them: a letter

@@ -9,6 +9,10 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
+use std::io::{self, Write};
+
+use crate::error::{Result, VolatilityError};
+
 /// Every field in a tar header is fixed width, and the blocks are padded out to
 /// this size.
 const BLOCK: usize = 512;
@@ -16,9 +20,51 @@ const BLOCK: usize = 512;
 /// The longest name an ordinary header can hold.
 const NAME_LIMIT: usize = 100;
 
-/// Builds a tar archive in memory.
-pub struct Archive {
-    data: Vec<u8>,
+/// An archive is padded to whole records of twenty blocks.
+const RECORD: usize = BLOCK * 20;
+
+/// Writes each tar member straight to its destination.
+pub struct Archive<'a> {
+    output: &'a mut dyn Write,
+    written: u64,
+}
+
+/// Open the destination and stream a tar archive through the chosen compressor.
+pub fn write_compressed<W: Write, T>(
+    format: &str,
+    open: impl FnOnce() -> io::Result<W>,
+    add_members: impl FnOnce(&mut Archive<'_>) -> Result<T>,
+) -> Result<T> {
+    let write = |output: &mut dyn Write| {
+        let mut archive = Archive::new(output);
+        let result = add_members(&mut archive)?;
+        archive.finish()?;
+        Ok::<T, VolatilityError>(result)
+    };
+    let (result, mut output) = match format {
+        "gz" => {
+            let mut encoder = flate2::write::GzEncoder::new(open()?, flate2::Compression::new(9));
+            let result = write(&mut encoder)?;
+            (result, encoder.finish()?)
+        }
+        "bz2" => {
+            let mut encoder = bzip2::write::BzEncoder::new(open()?, bzip2::Compression::new(9));
+            let result = write(&mut encoder)?;
+            (result, encoder.finish()?)
+        }
+        "xz" => {
+            let mut encoder = xz2::write::XzEncoder::new(open()?, 6);
+            let result = write(&mut encoder)?;
+            (result, encoder.finish()?)
+        }
+        _ => {
+            return Err(VolatilityError::Other(format!(
+                "Unknown compression format {format}"
+            )));
+        }
+    };
+    output.flush()?;
+    Ok(result)
 }
 
 /// What an entry is.
@@ -28,46 +74,35 @@ enum Kind<'a> {
     Symlink(&'a str),
 }
 
-impl Default for Archive {
-    fn default() -> Self {
-        Archive::new()
-    }
-}
-
-impl Archive {
-    pub fn new() -> Self {
-        Archive { data: Vec::new() }
+impl<'a> Archive<'a> {
+    fn new(output: &'a mut dyn Write) -> Self {
+        Archive { output, written: 0 }
     }
 
     /// Add a directory.
-    pub fn directory(&mut self, path: &str, mode: u32, mtime: f64) {
-        self.add(path, mode, mtime, Kind::Directory);
+    pub fn directory(&mut self, path: &str, mode: u32, mtime: f64) -> io::Result<()> {
+        self.add(path, mode, mtime, Kind::Directory)
     }
 
     /// Add a file with its contents.
-    pub fn file(&mut self, path: &str, mode: u32, mtime: f64, contents: &[u8]) {
-        self.add(path, mode, mtime, Kind::File(contents));
+    pub fn file(&mut self, path: &str, mode: u32, mtime: f64, contents: &[u8]) -> io::Result<()> {
+        self.add(path, mode, mtime, Kind::File(contents))
     }
 
     /// Add a symbolic link pointing at `target`.
-    pub fn symlink(&mut self, path: &str, target: &str, mode: u32, mtime: f64) {
-        self.add(path, mode, mtime, Kind::Symlink(target));
+    pub fn symlink(&mut self, path: &str, target: &str, mode: u32, mtime: f64) -> io::Result<()> {
+        self.add(path, mode, mtime, Kind::Symlink(target))
     }
 
     /// Close the archive: two empty blocks, then padding to a whole record.
-    pub fn finish(mut self) -> Vec<u8> {
-        self.data.extend(std::iter::repeat_n(0u8, BLOCK * 2));
-        // A record is twenty blocks, and an archive is a whole number of them.
-        let record = BLOCK * 20;
-        let remainder = self.data.len() % record;
-        if remainder != 0 {
-            self.data
-                .extend(std::iter::repeat_n(0u8, record - remainder));
-        }
-        self.data
+    fn finish(self) -> io::Result<()> {
+        let remainder = ((self.written + (BLOCK * 2) as u64) % RECORD as u64) as usize;
+        let padding = (RECORD - remainder) % RECORD;
+        self.output
+            .write_all(&[0; RECORD + BLOCK * 2][..BLOCK * 2 + padding])
     }
 
-    fn add(&mut self, path: &str, mode: u32, mtime: f64, kind: Kind) {
+    fn add(&mut self, path: &str, mode: u32, mtime: f64, kind: Kind) -> io::Result<()> {
         // A directory's name carries a trailing separator.
         let owned;
         let path = if matches!(kind, Kind::Directory) && !path.ends_with('/') {
@@ -96,7 +131,7 @@ impl Archive {
                 b'x',
                 "",
                 records.as_bytes(),
-            );
+            )?;
         }
 
         let (flag, target, contents): (u8, &str, &[u8]) = match kind {
@@ -104,7 +139,7 @@ impl Archive {
             Kind::Directory => (b'5', "", &[]),
             Kind::Symlink(target) => (b'2', target, &[]),
         };
-        self.write_entry(path, mode, mtime.trunc() as u64, flag, target, contents);
+        self.write_entry(path, mode, mtime.trunc() as u64, flag, target, contents)
     }
 
     fn write_entry(
@@ -115,7 +150,7 @@ impl Archive {
         flag: u8,
         target: &str,
         contents: &[u8],
-    ) {
+    ) -> io::Result<()> {
         let mut header = [0u8; BLOCK];
         // A name too long for the field is truncated here and given in full by
         // the extended record that precedes it.
@@ -142,12 +177,12 @@ impl Archive {
         write_octal(&mut header[148..155], checksum, 6);
         header[155] = b' ';
 
-        self.data.extend_from_slice(&header);
-        self.data.extend_from_slice(contents);
-        let remainder = contents.len() % BLOCK;
-        if remainder != 0 {
-            self.data.extend(std::iter::repeat_n(0u8, BLOCK - remainder));
-        }
+        self.output.write_all(&header)?;
+        self.output.write_all(contents)?;
+        let padding = (BLOCK - contents.len() % BLOCK) % BLOCK;
+        self.output.write_all(&[0; BLOCK][..padding])?;
+        self.written += contents.len() as u64 + (BLOCK + padding) as u64;
+        Ok(())
     }
 }
 
@@ -183,4 +218,133 @@ fn write_octal(field: &mut [u8], value: u64, digits: usize) {
     let start = field.len().saturating_sub(bytes.len() + 1);
     field[start..start + bytes.len()].copy_from_slice(bytes);
     field[field.len() - 1] = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::io::Read;
+
+    struct Observed<'a>(&'a RefCell<Vec<u8>>);
+
+    impl Write for Observed<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn member_reaches_the_writer_before_the_archive_is_finished() {
+        let bytes = RefCell::new(Vec::new());
+        let mut output = Observed(&bytes);
+        let mut archive = Archive::new(&mut output);
+        archive.file("sample", 0o444, 10.25, b"data").unwrap();
+        assert_eq!(bytes.borrow().len(), 2048);
+        assert_eq!(&bytes.borrow()[1536..1540], b"data");
+        archive.finish().unwrap();
+        assert_eq!(bytes.borrow().len(), 10240);
+        assert!(bytes.borrow()[2048..].iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn compressed_archives_round_trip_members_and_metadata() {
+        let long_name = "x".repeat(101);
+        let write_members = |archive: &mut Archive<'_>| {
+            archive.directory("/volume", 0o755, 10.25)?;
+            archive.file(&long_name, 0o444, 10.25, b"data")?;
+            archive.symlink("link", &long_name, 0o444, 10.25)?;
+            Ok(())
+        };
+        for format in ["gz", "bz2", "xz"] {
+            let mut compressed = Vec::new();
+            write_compressed(format, || Ok(&mut compressed), write_members).unwrap();
+            let mut raw = Vec::new();
+            match format {
+                "gz" => flate2::read::GzDecoder::new(&compressed[..]).read_to_end(&mut raw),
+                "bz2" => bzip2::read::BzDecoder::new(&compressed[..]).read_to_end(&mut raw),
+                "xz" => xz2::read::XzDecoder::new(&compressed[..]).read_to_end(&mut raw),
+                _ => unreachable!(),
+            }
+            .unwrap();
+
+            assert_eq!(raw.len(), 10240, "{format}");
+            for (offset, flag) in [
+                (0, b'x'),
+                (1024, b'5'),
+                (1536, b'x'),
+                (2560, b'0'),
+                (3584, b'x'),
+                (4608, b'2'),
+            ] {
+                let header = &raw[offset..offset + 512];
+                assert_eq!(header[156], flag, "{format} at {offset}");
+                assert_eq!(&header[257..265], b"ustar\x0000");
+                let checksum =
+                    u32::from_str_radix(std::str::from_utf8(&header[148..154]).unwrap(), 8)
+                        .unwrap();
+                let sum: u32 = header[..148]
+                    .iter()
+                    .chain(&header[156..])
+                    .map(|&b| u32::from(b))
+                    .sum();
+                assert_eq!(checksum, sum + 8 * u32::from(b' '));
+            }
+            assert_eq!(&raw[512..527], b"15 mtime=10.25\n");
+            assert_eq!(&raw[1024..1032], b"/volume/");
+            assert_eq!(&raw[1124..1132], b"0000755\0");
+            assert!(
+                raw[2048..2560]
+                    .windows(106)
+                    .any(|bytes| bytes == format!("path={long_name}").as_bytes())
+            );
+            assert_eq!(&raw[2660..2668], b"0000444\0");
+            assert_eq!(&raw[3072..3076], b"data");
+            assert!(
+                raw[4096..4608]
+                    .windows(110)
+                    .any(|bytes| bytes == format!("linkpath={long_name}").as_bytes())
+            );
+            assert!(raw[5120..].iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn archive_write_and_finish_errors_reach_the_caller() {
+        struct Reject;
+        impl Write for Reject {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("sink failed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        // Gzip emits its header on the first member write; bzip2 holds the
+        // small payload until the encoder is finished.
+        let member = write_compressed(
+            "gz",
+            || Ok(Reject),
+            |archive| {
+                let result = archive.file("sample", 0o444, 10.25, b"data");
+                assert!(result.is_err());
+                Ok(result?)
+            },
+        );
+        let finish = write_compressed(
+            "bz2",
+            || Ok(Reject),
+            |archive| {
+                archive.file("sample", 0o444, 10.25, b"data").unwrap();
+                Ok(())
+            },
+        );
+        for result in [member, finish] {
+            assert!(matches!(result, Err(crate::error::VolatilityError::Io(_))));
+        }
+    }
 }
