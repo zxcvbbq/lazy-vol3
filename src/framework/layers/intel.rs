@@ -612,6 +612,7 @@ impl IntelLayer {
             ));
         }
 
+        let windows = self.config.flavour == Flavour::Windows;
         for level in self.config.structure {
             if !self.page_is_valid(entry) {
                 return Err(VolatilityError::paged(
@@ -645,11 +646,23 @@ impl IntelLayer {
             let index = (mask_bits(page_address, start, position + 1) >> (position + 1)) as usize;
             entry = self.read_entry(&table, index);
 
-            if level.large_page && entry & PAGE_PSE != 0 {
-                // A large page terminates the walk. The PAT bit sits inside what
-                // would otherwise be address bits, so clear it before use.
-                if entry & PAGE_PAT_LARGE != 0 {
-                    entry -= PAGE_PAT_LARGE;
+            // In a Windows transition entry bit 7 is protection, not page size.
+            if level.large_page && entry & PAGE_PSE != 0 && (!windows || entry & PAGE_PRESENT != 0)
+            {
+                entry &= !PAGE_PAT_LARGE;
+                if windows {
+                    // Use the normal PFN mask; like upstream, x86 does not decode PSE-36.
+                    let frame = self.pte_pfn(entry) << self.page_shift();
+                    let page_size = 1u64 << (position + 1);
+                    if frame & (page_size - 1) != 0 {
+                        return Err(VolatilityError::paged(
+                            &self.name,
+                            page_address,
+                            position + 1,
+                            entry,
+                            format!("Large page frame {frame:#x} is not aligned to its size {page_size:#x}"),
+                        ));
+                    }
                 }
                 break;
             }
@@ -1019,7 +1032,161 @@ pub fn coalesce_mappings(entries: Vec<MappingEntry>) -> Vec<MappingEntry> {
 mod tests {
     use super::*;
     use crate::framework::layers::physical::BufferLayer;
+    use crate::framework::layers::scanners::{scan_layer, BytesScanner};
     use std::sync::Arc;
+
+    fn paging_fixture(
+        config: IntelConfig,
+        entries: &[(usize, u64)],
+    ) -> (LayerContainer, IntelLayer) {
+        let mut memory = vec![0u8; 0x8000];
+        for &(offset, entry) in entries {
+            let width = config.entry_size;
+            memory[offset..offset + width].copy_from_slice(&entry.to_le_bytes()[..width]);
+        }
+        memory[0x800..0x804].copy_from_slice(b"REAL");
+        memory[0x2800..0x2804].copy_from_slice(b"FAKE");
+        memory[0x5800..0x5804].copy_from_slice(b"REAL");
+
+        let layers = LayerContainer::new();
+        layers.add(Arc::new(BufferLayer::new("base", memory)));
+        let layer = IntelLayer::with_swap("virtual", "base", 0x1000, config, Vec::new());
+        (layers, layer)
+    }
+
+    fn scan_page(layers: &LayerContainer, layer: &IntelLayer, va: u64, needle: &[u8]) -> Vec<u64> {
+        let mut hits = Vec::new();
+        scan_layer(
+            layer,
+            layers,
+            &BytesScanner::new(needle),
+            Some(&[(va & !0xFFF, 0x1000)]),
+            |hit| hits.push(hit),
+        )
+        .unwrap();
+        hits
+    }
+
+    #[test]
+    fn windows_transition_with_bit_7_reaches_the_4k_leaf() {
+        let va = 0x4000_0800;
+        let transition = 1 << PAGE_BIT_TRANSITION;
+        let (layers, layer) = paging_fixture(
+            WINDOWS_INTEL_32E,
+            &[
+                (0x1000, 0x2001),
+                (0x2008, 0x3000 | transition | PAGE_PSE),
+                (0x3000, 0x4001),
+                (0x4000, 0x5001),
+            ],
+        );
+
+        let (mapped, size, _) = layer.translate(&layers, va).unwrap();
+        assert_eq!((mapped, size), (0x5800, 0x1000));
+        assert_eq!(layer.read(&layers, va, 4, false).unwrap(), b"REAL");
+        assert_eq!(scan_page(&layers, &layer, va, b"REAL"), [va]);
+        assert!(scan_page(&layers, &layer, va, b"FAKE").is_empty());
+    }
+
+    fn assert_misaligned_frame_faults(
+        config: IntelConfig,
+        va: u64,
+        entries: &[(usize, u64)],
+        page_bits: u32,
+    ) {
+        let (layers, layer) = paging_fixture(config, entries);
+        let translation = layer.translate(&layers, va);
+        assert!(
+            matches!(&translation, Err(error) if error.invalid_bits() == Some(page_bits)),
+            "expected a paged fault with {page_bits} invalid bits, got {translation:?}"
+        );
+        assert_eq!(
+            layer
+                .read(&layers, va, 4, false)
+                .unwrap_err()
+                .invalid_bits(),
+            Some(page_bits)
+        );
+        assert!(scan_page(&layers, &layer, va, b"FAKE").is_empty());
+    }
+
+    #[test]
+    fn windows_x64_faults_on_misaligned_1g_frame() {
+        assert_misaligned_frame_faults(
+            WINDOWS_INTEL_32E,
+            0x4000_0800,
+            &[(0x1000, 0x2001), (0x2008, 0x2001 | PAGE_PSE)],
+            30,
+        );
+    }
+
+    #[test]
+    fn windows_x64_faults_on_misaligned_2m_frame() {
+        assert_misaligned_frame_faults(
+            WINDOWS_INTEL_32E,
+            0x4000_0800,
+            &[
+                (0x1000, 0x2001),
+                (0x2008, 0x3001),
+                (0x3000, 0x2001 | PAGE_PSE),
+            ],
+            21,
+        );
+    }
+
+    #[test]
+    fn windows_x86_faults_on_pse36_bits_in_4m_frame() {
+        assert_misaligned_frame_faults(
+            WINDOWS_INTEL,
+            0x40_0800,
+            &[(0x1004, 0x2001 | PAGE_PSE)],
+            22,
+        );
+    }
+
+    #[test]
+    fn windows_x86_faults_on_4m_frame_aligned_to_only_2m() {
+        assert_misaligned_frame_faults(
+            WINDOWS_INTEL,
+            0x40_0800,
+            &[(0x1004, 0x20_0001 | PAGE_PSE)],
+            22,
+        );
+    }
+
+    #[test]
+    fn windows_pae_faults_on_misaligned_2m_frame() {
+        assert_misaligned_frame_faults(
+            WINDOWS_INTEL_PAE,
+            0x20_0800,
+            &[(0x1000, 0x3001), (0x3008, 0x2001 | PAGE_PSE)],
+            21,
+        );
+    }
+
+    #[test]
+    fn windows_x86_accepts_aligned_pat_marked_large_frame() {
+        let va = 0x40_0800;
+        let (layers, layer) = paging_fixture(
+            WINDOWS_INTEL,
+            &[(0x1004, PAGE_PRESENT | PAGE_PSE | PAGE_PAT_LARGE)],
+        );
+        let (mapped, size, _) = layer.translate(&layers, va).unwrap();
+        assert_eq!((mapped, size), (0x800, 0x40_0000));
+        assert_eq!(layer.read(&layers, va, 4, false).unwrap(), b"REAL");
+        assert_eq!(scan_page(&layers, &layer, va, b"REAL"), [va]);
+    }
+
+    #[test]
+    fn linux_prot_none_huge_page_still_terminates_the_walk() {
+        let pfn_mask = ((1 << LINUX_INTEL_32E.maxphyaddr) - 1) & !0xFFF;
+        let prot_none_huge = (!0x4000_0000 & pfn_mask) | PAGE_PROTNONE | PAGE_PSE;
+        let (layers, layer) = paging_fixture(
+            LINUX_INTEL_32E,
+            &[(0x1000, 0x2001), (0x2008, 0x3001), (0x3000, prot_none_huge)],
+        );
+        assert_eq!(layer.translate(&layers, 0x4000_1234).unwrap().1, 0x20_0000);
+    }
 
     /// Build a minimal 4-level page table mapping one virtual page.
     fn build_32e_image(virtual_address: u64, physical_page: u64) -> (Vec<u8>, u64) {

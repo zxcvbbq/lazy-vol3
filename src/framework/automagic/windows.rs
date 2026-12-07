@@ -141,27 +141,18 @@ impl SelfReferenceTest {
         self.valid_indices.accepts(index).then_some(index)
     }
 
-    /// Whether a page really looks like a page table.
-    ///
-    /// A table with almost nothing in it is a decoy that recent Windows
-    /// leaves lying around, and one holding a pointer past the end of the
-    /// address space its layer admits is not a table for that layer. Both
-    /// checks are the ones upstream makes after a match.
-    fn table_holds_up(&self, page: &[u8], limit: u64) -> bool {
-        let mut valid = 0usize;
-        let mut highest = 0u64;
+    /// Return the highest ordinary present pointer, as upstream does before translating.
+    fn max_pointer(&self, page: &[u8]) -> u64 {
+        let mut highest = 0;
         for chunk in page.chunks_exact(self.entry_size) {
             let entry = read_entry(chunk);
-            // A large page needs more working out than this is worth, so only
-            // ordinary present entries count.
+            // Large pages need separate frame decoding; only ordinary pointers count.
             if entry & 1 == 0 || entry & 0x80 != 0 {
                 continue;
             }
-            valid += 1;
-            highest = highest.max((entry ^ (entry & 0xFFF)) % self.maximum_address);
+            highest = highest.max((entry & !0xFFF) % self.maximum_address);
         }
-        // Ten is the count upstream settles for.
-        valid >= 10 && highest <= limit
+        highest
     }
 }
 
@@ -244,7 +235,7 @@ pub fn paging_at(context: &Arc<Context>, layer_name: &str, dtb: u64) -> Option<&
         .find_map(|test| test.check(&page, dtb).map(|_| test.label))
 }
 
-/// The two passes upstream makes over the image, each with its own tests and
+/// The three passes upstream makes over the image, each with its own tests and
 /// its own places to look.
 ///
 /// Where the DTB scan fails, upstream attempts a heuristic of checking for the
@@ -270,6 +261,7 @@ const SEARCHES: &[(&[&SelfReferenceTest], &[(u64, u64)])] = &[
         &[&TEST_PAE, &TEST_32, &TEST_64_LEGACY],
         &[(0x30000, 0x100_0000)],
     ),
+    (&[&TEST_64], &[(0xA00000, 0x5000000)]),
 ];
 
 /// Scans through all pages using DTB tests to determine a dtb offset and
@@ -287,7 +279,7 @@ pub fn find_dtb(context: &Arc<Context>, layer_name: &str) -> Result<Option<(u64,
         let mut hits: Vec<(usize, u64)> = Vec::new();
 
         for (start, length) in *ranges {
-            let end = (start + length).min(maximum);
+            let end = (start + length).min(maximum.saturating_add(1));
             if *start >= end {
                 continue;
             }
@@ -322,13 +314,6 @@ pub fn find_dtb(context: &Arc<Context>, layer_name: &str) -> Result<Option<(u64,
         hits.sort_unstable();
         for (which, dtb) in hits {
             let test = tests[which];
-            let Ok(page) = layer.read(&context.layers, dtb, PAGE_SIZE, false) else {
-                continue;
-            };
-            if !test.table_holds_up(&page, maximum) {
-                log::debug!("The table at {dtb:#x} does not hold up; ignoring it");
-                continue;
-            }
             // A match on the PAE test names the table four pages below it,
             // confirmed by the four pages that table should map.
             let dtb = match test.label {
@@ -338,6 +323,16 @@ pub fn find_dtb(context: &Arc<Context>, layer_name: &str) -> Result<Option<(u64,
                 },
                 _ => dtb,
             };
+            let Ok(page) = layer.read(&context.layers, dtb, PAGE_SIZE, false) else {
+                continue;
+            };
+            let max_pointer = test.max_pointer(&page);
+            if max_pointer > maximum {
+                log::debug!(
+                    "DTB {dtb:#x} has a pointer past the capture: {max_pointer:#x} > {maximum:#x}"
+                );
+                continue;
+            }
             // A page that passes the table tests still has to translate like a
             // Windows address space, which is what upstream builds a throwaway
             // layer to find out.
@@ -589,6 +584,105 @@ pub(super) fn detect_with_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::framework::layers::physical::BufferLayer;
+    use crate::framework::layers::segmented::{Segment, SegmentedLayer};
+
+    fn put_entry(memory: &mut [u8], offset: usize, entry: u64) {
+        memory[offset..offset + 8].copy_from_slice(&entry.to_le_bytes());
+    }
+
+    fn x64_dtb_image(dtb: u64, nt_major: u32) -> Arc<Context> {
+        const TABLES: u64 = 0x1AC000;
+        let mut memory = vec![0; 5 * PAGE_SIZE];
+        // Four packed pages: PDPT, PD, PT, and the kernel shared data page.
+        put_entry(&mut memory, 0, (TABLES + 0x1000) | 1);
+        put_entry(&mut memory, 0x1000, (TABLES + 0x2000) | 1);
+        put_entry(&mut memory, 0x2000, (TABLES + 0x3000) | 1);
+        memory[0x326C..0x3270].copy_from_slice(&nt_major.to_le_bytes());
+        // A randomized self-reference and the PML4 entry for 0xFFFF_F780_0000_0000.
+        put_entry(&mut memory, 0x4000 + 0x100 * 8, dtb | 1);
+        put_entry(&mut memory, 0x4000 + 0x1EF * 8, TABLES | 1);
+
+        let context = Arc::new(Context::new());
+        context
+            .layers
+            .add(Arc::new(BufferLayer::new("packed", memory)));
+        let physical = SegmentedLayer::new(
+            "physical",
+            "packed",
+            vec![
+                Segment::linear(TABLES, 0, 0x4000),
+                Segment::linear(dtb, 0x4000, 0x1000),
+            ],
+            Default::default(),
+        )
+        .unwrap();
+        context.layers.add(Arc::new(physical));
+        context
+    }
+
+    #[test]
+    fn finds_high_x64_dtb_on_the_final_complete_page() {
+        let dtb = 0xA01000;
+        let context = x64_dtb_image(dtb, 10);
+        assert_eq!(
+            find_dtb(&context, "physical").unwrap(),
+            Some((dtb, "WindowsIntel32e"))
+        );
+    }
+
+    #[test]
+    fn finds_fast_pass_dtb_with_fewer_than_ten_present_pointers() {
+        let dtb = 0x1AB000;
+        let context = x64_dtb_image(dtb, 10);
+        assert_eq!(
+            find_dtb(&context, "physical").unwrap(),
+            Some((dtb, "WindowsIntel32e"))
+        );
+    }
+
+    #[test]
+    fn rejects_dtb_with_invalid_kuser_shared_data() {
+        let dtb = 0x1AB000;
+        let context = x64_dtb_image(dtb, 7);
+        let probe = IntelLayer::new("probe", "physical", dtb, WINDOWS_INTEL_32E);
+        assert_eq!(
+            paging_at(&context, "physical", dtb),
+            Some("WindowsIntel32e")
+        );
+        let (shared_page, _) = probe
+            .translate_single(&context.layers, 0xFFFF_F780_0000_0000)
+            .unwrap();
+        assert_eq!(shared_page, 0x1AF000);
+        assert!(!looks_like_windows(&context, &probe));
+        assert_eq!(find_dtb(&context, "physical").unwrap(), None);
+    }
+
+    #[test]
+    fn validates_pae_max_pointer_on_the_corrected_top_page() {
+        let mut memory = vec![0; 0x37000];
+        for index in 0..4 {
+            put_entry(
+                &mut memory,
+                0x30000 + 8 * index,
+                (0x31000 + 0x1000 * index as u64) | 1,
+            );
+        }
+        put_entry(&mut memory, 0x34000 + 3 * 8, 0x34001);
+        // This directory entry is not part of the top-level max-pointer check.
+        put_entry(&mut memory, 0x34000 + 4 * 8, 0x800001);
+        put_entry(&mut memory, 0x34000 + 0x1FE * 8, 0x35001);
+        put_entry(&mut memory, 0x35000 + 0x1F0 * 8, 0x36001);
+        memory[0x3626C..0x36270].copy_from_slice(&10u32.to_le_bytes());
+        let context = Arc::new(Context::new());
+        context
+            .layers
+            .add(Arc::new(BufferLayer::new("physical", memory)));
+        assert_eq!(
+            find_dtb(&context, "physical").unwrap(),
+            Some((0x30000, "WindowsIntelPAE"))
+        );
+    }
 
     /// A page whose entry at `index` points back at the page itself.
     fn self_referential_page(page_address: u64, index: usize, entry_size: usize) -> Vec<u8> {
