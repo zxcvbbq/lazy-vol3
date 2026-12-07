@@ -4,3 +4,4 @@
 *.lime
 *.vmem
 *.vmsn
+.worktrees/
