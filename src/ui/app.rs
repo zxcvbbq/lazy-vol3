@@ -16,6 +16,7 @@ use ratatui_crossterm::CrosstermBackend;
 
 use crate::app::{Launch, Session};
 use crate::framework::plugins::{PluginRegistry, RequirementKind};
+use crate::framework::renderers::export::ExportFormat;
 use crate::{Result, VolatilityError};
 
 use super::{
@@ -24,7 +25,7 @@ use super::{
     results::Results,
     startup::Startup,
     view::GridView,
-    worker::{RunEvent, RunRequest, Worker},
+    worker::{Job, RunEvent, RunRequest, Worker},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,11 @@ pub(super) enum Focus {
 pub(super) enum Tab {
     Options,
     Results,
+}
+
+pub(super) enum ExportPrompt {
+    Format(usize),
+    Path(ExportFormat, String),
 }
 
 pub(super) struct App {
@@ -58,6 +64,9 @@ pub(super) struct App {
     pub(super) worker: Worker,
     pub(super) results: Results,
     pub(super) result_error: Option<VolatilityError>,
+    pub(super) export_prompt: Option<ExportPrompt>,
+    pub(super) export_job: Option<Job<Result<PathBuf>>>,
+    pub(super) export_status: Option<Result<PathBuf>>,
     pub(super) grid_view: GridView,
     pub(super) quit_requested: bool,
 }
@@ -82,6 +91,9 @@ impl App {
             worker: Worker::default(),
             results: Results::default(),
             result_error: None,
+            export_prompt: None,
+            export_job: None,
+            export_status: None,
             grid_view: GridView::default(),
             quit_requested: false,
         })
@@ -121,14 +133,26 @@ impl App {
     fn clear_result(&mut self) {
         self.results.clear();
         self.result_error = None;
+        self.export_prompt = None;
+        self.export_status = None;
         self.grid_view = GridView::default();
     }
 
     fn editing_text(&self) -> bool {
-        self.searching || self.draft.is_some() || self.grid_view.editing
+        self.searching
+            || self.draft.is_some()
+            || self.grid_view.editing
+            || matches!(self.export_prompt, Some(ExportPrompt::Path(..)))
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.worker.is_busy() || self.export_job.is_some()
     }
 
     fn start_run(&mut self) {
+        if self.busy() {
+            return;
+        }
         let (Some(plugin), Some(session)) = (self.plugins.selected(), &self.session) else {
             return;
         };
@@ -146,8 +170,47 @@ impl App {
         }
     }
 
+    fn export_key(&mut self, mut prompt: ExportPrompt, key: KeyEvent) {
+        use KeyCode::*;
+        match key.code {
+            Esc => return,
+            Enter => {
+                match prompt {
+                    ExportPrompt::Format(index) => {
+                        let format = ExportFormat::AVAILABLE[index];
+                        let (_, extension) = format.label_and_extension();
+                        self.export_prompt =
+                            Some(ExportPrompt::Path(format, format!("results.{extension}")));
+                    }
+                    ExportPrompt::Path(format, text) => {
+                        if let Some(grid) = self.results.shared_grid() {
+                            self.export_job = Some(Job::start(move || {
+                                let path = PathBuf::from(text);
+                                format.save(&grid, &path)?;
+                                Ok(path)
+                            }));
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        match &mut prompt {
+            ExportPrompt::Format(index) => match key.code {
+                Down | Right | Char('j' | 'l') => {
+                    *index = (*index + 1).min(ExportFormat::AVAILABLE.len() - 1)
+                }
+                Up | Left | Char('k' | 'h') => *index = index.saturating_sub(1),
+                _ => {}
+            },
+            ExportPrompt::Path(_, text) => edit(text, key),
+        }
+        self.export_prompt = Some(prompt);
+    }
+
     fn retry(&mut self) {
-        if self.worker.is_busy() || self.startup.has_symbols {
+        if self.busy() || self.startup.has_symbols {
             return;
         }
         if let Some(session) = self.session.take() {
@@ -174,6 +237,13 @@ impl App {
             }
             redraw = true;
         }
+        if self.export_job.as_ref().is_some_and(Job::is_finished) {
+            self.export_status = self
+                .export_job
+                .take()
+                .map(|job| job.join().and_then(|result| result));
+            redraw = true;
+        }
         if self.results.poll() {
             self.grid_view.reset_rows();
             redraw = true;
@@ -182,7 +252,7 @@ impl App {
     }
 
     fn can_exit(&self) -> bool {
-        self.quit_requested && !self.worker.is_busy()
+        self.quit_requested && !self.busy()
     }
 
     fn key(&mut self, key: KeyEvent) {
@@ -194,6 +264,10 @@ impl App {
             self.quit_requested = true;
         }
         if self.quit_requested {
+            return;
+        }
+        if let Some(prompt) = self.export_prompt.take() {
+            self.export_key(prompt, key);
             return;
         }
         if let Some(draft) = &mut self.draft {
@@ -265,7 +339,16 @@ impl App {
                 }
             }
             Enter if result_focus => self.grid_view.open_detail(&self.results),
-            Char('/') if !self.worker.is_busy() && !self.opening() => {
+            Char('e')
+                if result_focus
+                    && !self.busy()
+                    && self.session.is_some()
+                    && self.results.grid().is_some() =>
+            {
+                self.export_status = None;
+                self.export_prompt = Some(ExportPrompt::Format(0));
+            }
+            Char('/') if !self.busy() && !self.opening() => {
                 self.focus = Focus::Plugins;
                 self.searching = true;
             }
@@ -304,7 +387,7 @@ impl App {
             _ => 0,
         };
         match self.focus {
-            Focus::Plugins if !self.worker.is_busy() && vertical != 0 => {
+            Focus::Plugins if !self.busy() && vertical != 0 => {
                 if self.plugins.move_by(vertical) {
                     self.selection_changed();
                 }
@@ -361,6 +444,14 @@ impl App {
 
     pub(super) fn opening(&self) -> bool {
         self.startup.is_opening()
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(job) = self.export_job.take() {
+            let _ = job.join();
+        }
     }
 }
 

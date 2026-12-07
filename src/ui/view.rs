@@ -8,15 +8,17 @@ use ratatui::{
     layout::{Constraint, Margin, Rect},
     style::{Color, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Borders, Cell, Paragraph, Row, Scrollbar, ScrollbarState, Table, Wrap},
+    widgets::{
+        Block, Borders, Cell, Clear, Paragraph, Row, Scrollbar, ScrollbarState, Table, Wrap,
+    },
 };
 
 use crate::framework::context::ConfigValue;
 use crate::framework::plugins::{OperatingSystem, RequirementKind};
-use crate::framework::renderers::Truncation;
+use crate::framework::renderers::{Truncation, export::ExportFormat};
 
 use super::{
-    app::{App, Focus, Tab},
+    app::{App, ExportPrompt, Focus, Tab},
     form::FormField,
     layout::{self, top},
     results::{Results, clean, preview, value_text},
@@ -129,8 +131,22 @@ impl App {
             }
         }
 
-        let help = if self.quit_requested {
+        if let Some(prompt) = &self.export_prompt {
+            draw_export_prompt(frame, work, prompt);
+        }
+        let notice = self.export_status.as_ref().map(|result| match result {
+            Ok(path) => format!("Exported {}", clean(&path.to_string_lossy())),
+            Err(error) => format!("Export failed · {}", clean(&error.to_string())),
+        });
+        let help = if self.quit_requested && self.export_job.is_some() {
+            "Quit pending · waiting for the export to finish"
+        } else if self.quit_requested && self.worker.is_busy() {
             "Quit pending · waiting for the plugin to finish writing"
+        } else if let Some(prompt) = &self.export_prompt {
+            match prompt {
+                ExportPrompt::Format(_) => "↑/↓ choose format   Enter next   Esc cancel",
+                ExportPrompt::Path(..) => "Enter save   Esc cancel   Ctrl+U clear   Ctrl+C quit",
+            }
         } else if self.draft.is_some() {
             "Enter save   Esc cancel   Ctrl+U clear   Ctrl+C quit"
         } else if self.searching {
@@ -141,6 +157,8 @@ impl App {
             "↑/↓ scroll   i/Esc back   r retry symbols   q quit"
         } else if self.opening() {
             "q / Ctrl+C quit"
+        } else if self.export_job.is_some() {
+            "Exporting results · q quit after export"
         } else if self.worker.is_busy() {
             "Running plugin · selection locked   q quit after run"
         } else if self.grid_view.detail.is_some() {
@@ -152,9 +170,13 @@ impl App {
                 (Focus::Body, Tab::Options) => {
                     "↑/↓ or j/k select field   Enter edit or cycle   F5/x run"
                 }
-                (Focus::Body, Tab::Results) => {
-                    "/ search   c scope   Enter cell   ↑/↓ rows   ←/→ columns"
-                }
+                (Focus::Body, Tab::Results) => notice.as_deref().unwrap_or_else(|| {
+                    if self.results.grid().is_some() && !self.opening() {
+                        "e export   / search   c scope   Enter cell   ↑/↓ rows   ←/→ columns"
+                    } else {
+                        "/ search   c scope   Enter cell   ↑/↓ rows   ←/→ columns"
+                    }
+                }),
             }
         };
         frame.render_widget(
@@ -365,6 +387,53 @@ impl App {
         if !self.results.is_searching() {
             self.grid_view
                 .draw(frame, table, &self.results, self.focus == Focus::Body);
+        }
+    }
+}
+
+fn draw_export_prompt(frame: &mut Frame, area: Rect, prompt: &ExportPrompt) {
+    match prompt {
+        ExportPrompt::Format(selected) => {
+            let (area, _) = top(area, ExportFormat::AVAILABLE.len() as u16 + 1);
+            let (title, list) = top(area, 1);
+            let mut offset = 0;
+            follow(
+                &mut offset,
+                *selected,
+                usize::from(list.height),
+                ExportFormat::AVAILABLE.len(),
+            );
+            let lines: Vec<_> = ExportFormat::AVAILABLE
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(usize::from(list.height))
+                .map(|(index, format)| {
+                    item(index == *selected, true, format.label_and_extension().0)
+                })
+                .collect();
+            frame.render_widget(Clear, area);
+            frame.render_widget(Paragraph::new("Export format".bold().fg(ACCENT)), title);
+            frame.render_widget(Paragraph::new(lines), list);
+        }
+        ExportPrompt::Path(format, path) => {
+            let (area, _) = top(area, 2);
+            let (title, field) = top(area, 1);
+            let line = Line::raw(format!("> {}▏", clean(path)));
+            let scroll = line.width().saturating_sub(usize::from(field.width));
+            frame.render_widget(Clear, area);
+            frame.render_widget(
+                Paragraph::new(
+                    format!("Save {} to", format.label_and_extension().0)
+                        .bold()
+                        .fg(ACCENT),
+                ),
+                title,
+            );
+            frame.render_widget(
+                Paragraph::new(line).scroll((0, u16::try_from(scroll).unwrap_or(u16::MAX))),
+                field,
+            );
         }
     }
 }

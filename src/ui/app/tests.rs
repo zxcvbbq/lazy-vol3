@@ -199,6 +199,106 @@ fn results_keys_reach_wide_columns_and_display_the_full_sanitized_cell() {
     assert!(screen(&mut app).contains("Column 6"));
 }
 
+#[test]
+fn results_export_saves_unfiltered_rows_without_overwriting() {
+    let directory = tempfile::tempdir().unwrap();
+    let image = directory.path().join("capture.raw");
+    fs::write(&image, [0; 8192]).unwrap();
+    let session = Session::open(Launch {
+        image,
+        custom: None,
+        offline: true,
+    })
+    .unwrap();
+    let mut registry = PluginRegistry::new();
+    registry.add(Arc::new(Banners));
+    let mut app = App::new(Startup::ready(&session), registry).unwrap();
+    app.use_session(session);
+    press(&mut app, KeyCode::Esc);
+    app.tab = Tab::Results;
+    app.focus = Focus::Body;
+    let mut grid = TreeGrid::new(vec![Column::string("Name")]);
+    grid.push(0, vec![Value::string("visible")]).unwrap();
+    grid.push(0, vec![Value::string("hidden")]).unwrap();
+    app.results.replace(grid);
+    app.results.set_query("visible");
+    tick_until(&mut app, |app| app.results.matches() == 1);
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 25)).unwrap();
+    let mut screen = |app: &mut App| -> String {
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    };
+    assert!(screen(&mut app).contains("e export"));
+    press(&mut app, KeyCode::Char('e'));
+    let picker = screen(&mut app);
+    for format in ["CSV", "JSON", "JSONL", "Mermaid"] {
+        assert!(picker.contains(format));
+    }
+    assert_eq!(
+        picker.contains("Arrow IPC"),
+        cfg!(feature = "columnar-export")
+    );
+    assert_eq!(
+        picker.contains("Parquet"),
+        cfg!(feature = "columnar-export")
+    );
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    let edit_path = |app: &mut App, path: &std::path::Path| {
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in path.to_str().unwrap().chars() {
+            press(app, KeyCode::Char(ch));
+        }
+        press(app, KeyCode::Enter);
+    };
+    let path = directory.path().join("result.jsonl");
+    edit_path(&mut app, &path);
+    press(&mut app, KeyCode::F(5));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !screen(&mut app).contains("Exported") {
+        assert!(Instant::now() < deadline, "export did not finish");
+        app.tick().unwrap();
+        std::thread::yield_now();
+    }
+    let text = fs::read_to_string(&path).unwrap();
+    let names: Vec<_> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["Name"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(names, ["visible", "hidden"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    press(&mut app, KeyCode::Char('e'));
+    press(&mut app, KeyCode::Enter);
+    edit_path(&mut app, &path);
+    press(&mut app, KeyCode::Char('q'));
+    assert!(!app.can_exit());
+    tick_until(&mut app, App::can_exit);
+    let result = screen(&mut app);
+    assert!(result.contains("already exists"));
+    assert!(result.contains("1 / 2 matches"));
+    assert_eq!(fs::read_to_string(path).unwrap(), text);
+}
+
 fn tick_until(app: &mut App, done: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !done(app) {

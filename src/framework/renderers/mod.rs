@@ -19,12 +19,16 @@
 //! Derived from Volatility 3, Copyright Volatility Foundation, licensed under
 //! the Volatility Software License 1.0.
 
-pub mod text;
-pub mod json;
-pub mod csv;
+#[cfg(feature = "columnar-export")]
+pub mod columnar;
 pub mod conversion;
+pub mod csv;
+pub(crate) mod export;
 pub mod filter;
 pub mod format_hints;
+pub mod json;
+pub mod mermaid;
+pub mod text;
 
 use std::fmt;
 
@@ -175,7 +179,10 @@ pub enum Value {
     /// A run of bytes read out of a layer, dumped the same way, except that
     /// bytes the layer does not actually hold are shown as `__` rather than as
     /// the zeroes padding supplied.
-    LayerDump { bytes: Vec<u8>, missing: Vec<usize> },
+    LayerDump {
+        bytes: Vec<u8>,
+        missing: Vec<usize>,
+    },
     /// Bytes that are meant to be text in the wide encoding, shown as such
     /// when decoding them loses nothing and as a dump when it would.
     WideText(Vec<u8>),
@@ -291,7 +298,8 @@ impl fmt::Display for Value {
             Value::MultiString(bytes) => {
                 let text = decode_wide(bytes);
                 let halved = bytes.len() / 2;
-                if halved.saturating_sub(1) <= text.chars().count() && text.chars().count() <= halved
+                if halved.saturating_sub(1) <= text.chars().count()
+                    && text.chars().count() <= halved
                 {
                     write!(f, "{}", text.split('\0').collect::<Vec<&str>>().join("\n"))
                 } else {
@@ -598,7 +606,10 @@ impl TreeGrid {
         }
 
         groups.sort_by(|left, right| {
-            let ordering = compare_values(&left[0].values[column_index], &right[0].values[column_index]);
+            let ordering = compare_values(
+                &left[0].values[column_index],
+                &right[0].values[column_index],
+            );
             if descending {
                 ordering.reverse()
             } else {
@@ -632,17 +643,83 @@ pub trait Renderer {
     fn render(&self, grid: &TreeGrid, output: &mut dyn std::io::Write) -> Result<()>;
 }
 
+fn require_complete(grid: &TreeGrid) -> Result<()> {
+    if grid.truncation() != Truncation::None || grid.aborted() || grid.failure().is_some() {
+        return Err(VolatilityError::Render(
+            "Cannot export incomplete results".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Preorder parent IDs, with one stack entry per ancestor even if depths skip levels.
+fn row_parents(rows: &[Row]) -> impl Iterator<Item = Option<usize>> + '_ {
+    rows.iter()
+        .enumerate()
+        .scan(Vec::<(usize, usize)>::new(), |ancestors, (index, row)| {
+            while ancestors
+                .last()
+                .is_some_and(|&(depth, _)| depth >= row.depth)
+            {
+                ancestors.pop();
+            }
+            let parent = ancestors.last().map(|&(_, id)| id);
+            ancestors.push((row.depth, index));
+            Some(parent)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn export_mermaid_produces_an_empty_graph_with_or_without_columns() {
+        for columns in [vec![], vec![Column::string("Name")]] {
+            let mut out = Vec::new();
+            mermaid::MermaidRenderer
+                .render(&TreeGrid::new(columns), &mut out)
+                .unwrap();
+            assert_eq!(out, b"graph TD\n");
+        }
+    }
+
+    #[test]
+    fn export_mermaid_uses_preorder_parents_and_escapes_labels() {
+        let mut grid = TreeGrid::new(vec![Column::string("N<ame>"), Column::uint("PID")]);
+        for (depth, name) in [
+            (0, "host\"<br>&#34;\r\nnext"),
+            (2, "child"),
+            (usize::MAX, "grandchild"),
+            (2, "sibling"),
+            (0, "other root"),
+        ] {
+            grid.push(depth, vec![Value::string(name), Value::hex(42)])
+                .unwrap();
+        }
+        let mut out = Vec::new();
+        mermaid::MermaidRenderer.render(&grid, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            concat!(
+                "graph TD\n",
+                "\tn1[\"N&lt;ame&gt;:host&quot;&lt;br&gt;&amp;#35;34;<br>next<br>PID:0x2a\"]\n",
+                "\tn1 --> n2[\"N&lt;ame&gt;:child<br>PID:0x2a\"]\n",
+                "\tn2 --> n3[\"N&lt;ame&gt;:grandchild<br>PID:0x2a\"]\n",
+                "\tn1 --> n4[\"N&lt;ame&gt;:sibling<br>PID:0x2a\"]\n",
+                "\tn5[\"N&lt;ame&gt;:other root<br>PID:0x2a\"]\n",
+            )
+        );
+    }
+
+    #[test]
     fn rows_must_match_the_declared_columns() {
         let mut grid = TreeGrid::new(vec![Column::uint("PID"), Column::string("Name")]);
         assert!(grid.push(0, vec![Value::uint(4)]).is_err());
-        assert!(grid
-            .push(0, vec![Value::uint(4), Value::string("System")])
-            .is_ok());
+        assert!(
+            grid.push(0, vec![Value::uint(4), Value::string("System")])
+                .is_ok()
+        );
     }
 
     #[test]
@@ -654,7 +731,11 @@ mod tests {
         grid.push(1, vec![Value::uint(11)]).unwrap();
 
         grid.sort_by_column(0, false);
-        let order: Vec<String> = grid.rows().iter().map(|r| r.values[0].to_string()).collect();
+        let order: Vec<String> = grid
+            .rows()
+            .iter()
+            .map(|r| r.values[0].to_string())
+            .collect();
         assert_eq!(order, vec!["1", "11", "9", "99"]);
     }
 

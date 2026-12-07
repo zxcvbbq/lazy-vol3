@@ -67,7 +67,7 @@ jobs:
 
       - name: Build
         # Bundle liblzma so macOS archives do not depend on a Homebrew path.
-        run: cargo build --release --locked --features xz2/static --target ${{ matrix.target }}
+        run: cargo build --release --locked --features xz2/static,columnar-export --target ${{ matrix.target }}
 
       - name: Package Linux and macOS
         if: runner.os != 'Windows'

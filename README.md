@@ -71,10 +71,19 @@ Default search locations include `VOLRS_SYMBOL_PATH` (colon-separated), `$XDG_DA
 | Results | `/`, `c` | Search cell values or cycle the column scope. |
 | Results | `↑` / `↓`, `PgUp` / `PgDn`, `←` / `→` | Navigate rows and columns. `Home` returns to the first row and column. |
 | Results | `Enter` | Open the full cell value. Scroll with the arrow and page keys; return with `Esc` or `Enter`. |
+| Results | `e` | Choose an export format and save the completed results to a new file. |
 | Workspace | `i`, `r` | Open capture details or retry symbol lookup. |
-| Workspace | `q` or `Ctrl+C` | Quit. An active plugin run finishes before the app exits. |
+| Workspace | `q` or `Ctrl+C` | Quit after any active plugin run or export finishes. |
 
 Search is literal and case-insensitive, including multiline cells. Tree results keep surrounding branches visible for context without counting those rows as matches. Changing plugins or running a plugin again clears its previous results and search. While editing text, `Ctrl+U` clears the field; `Enter` finishes editing, and `Esc` cancels an option edit.
+
+## Export results
+
+With the Results pane focused, press `e`, use the arrow keys to choose a format, and press `Enter`. Edit the destination path and press `Enter` to save or `Esc` to cancel. Relative paths start in the directory where you launched lazy-vol3. The destination must be a new file in an existing local folder. Exports include every row of the completed result, regardless of the current search or column scope.
+
+CSV, JSON, JSONL, and Mermaid are available in every build. For Arrow IPC streams and Snappy-compressed Parquet, use a build with `columnar-export`. The release workflow enables this feature. To enable it when building from source, run `cargo build --release --locked --features columnar-export`.
+
+Arrow and Parquet preserve typed values, including raw bytes, unsigned addresses, nulls, and timestamps at millisecond resolution. Tree results include zero-based `_vol_id` and nullable `_vol_parent_id` columns. Flat results contain only the plugin's columns.
 
 ## License
 

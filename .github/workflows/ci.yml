@@ -13,11 +13,20 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: default
+            features: ''
+          - mode: columnar-export
+            features: --features columnar-export
+    name: Test (${{ matrix.mode }})
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --locked
+        run: cargo build --locked ${{ matrix.features }}
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked ${{ matrix.features }}

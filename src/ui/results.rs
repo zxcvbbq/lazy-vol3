@@ -58,6 +58,10 @@ impl Results {
         self.grid.as_deref()
     }
 
+    pub(super) fn shared_grid(&self) -> Option<Arc<TreeGrid>> {
+        self.grid.clone()
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }
