@@ -21,9 +21,32 @@ pub fn set(path: PathBuf) {
     *chosen().write().unwrap() = Some(path);
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DIRECTORY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_directory<T>(path: PathBuf, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_DIRECTORY.replace(self.0.take());
+        }
+    }
+
+    let _restore = Restore(TEST_DIRECTORY.replace(Some(path)));
+    run()
+}
+
 /// Where cached items live, which is under the user's cache directory unless
 /// they asked for somewhere else.
 pub fn directory() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_DIRECTORY.with_borrow(Clone::clone) {
+        return Some(path);
+    }
     if let Some(path) = chosen().read().unwrap().clone() {
         return Some(path);
     }
@@ -77,7 +100,10 @@ pub fn offline() -> bool {
 
 /// A session carries its own network policy. Legacy callers use the CLI setting.
 pub(crate) fn offline_for(context: &crate::framework::context::Context) -> bool {
-    context.config.get_bool("automagic.offline").unwrap_or_else(offline)
+    context
+        .config
+        .get_bool("automagic.offline")
+        .unwrap_or_else(offline)
 }
 
 /// Where symbol files are fetched from, when they are.

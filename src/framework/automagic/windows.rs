@@ -559,19 +559,26 @@ pub(super) fn detect_with_layer(
     // address while the kernel base is virtual, and only a record the virtual
     // layer's image owns can be checked when the image is reopened. A run that
     // only confirmed what was already written has nothing to add.
-    let mapped = pdbscan::kernel_at(context, &layer_name, found.virtual_offset)
-        .filter(|mapped| mapped.candidate.symbol_file_name() == identity);
+    // A cached record is only good for a mapped record naming the same PDB
+    // basename as well as the same GUID and age, and symbol lookup uses the
+    // basename: a fallback record could otherwise cache a directory the next
+    // open does not search.
+    let mapped = pdbscan::kernel_at(context, &layer_name, found.virtual_offset).filter(|mapped| {
+        mapped.candidate.symbol_file_name() == identity
+            && mapped.candidate.pdb_name == found.candidate.pdb_name
+    });
     let record_offset = mapped
         .as_ref()
         .map(|mapped| mapped.candidate.signature_offset);
     // Only the mapped check can be repeated when the image is reopened, so it is
     // what gets compared and written.
-    let already_known = match (remembered.as_ref(), mapped) {
+    let already_known = match (remembered.as_ref(), &mapped) {
         (Some(facts), Some(mapped)) => {
-            facts.kernel_offset == found.virtual_offset
-                && facts.banner_offset == mapped.candidate.signature_offset
-                && facts.dtb == dtb
+            facts.banner_offset == mapped.candidate.signature_offset
                 && facts.banner == identity
+                && facts.symbols == location.display()
+                && facts.kernel_offset == found.virtual_offset
+                && facts.dtb == dtb
         }
         _ => false,
     };
@@ -774,15 +781,18 @@ mod tests {
 
     /// Run detection twice over one image whose virtual layer maps physical
     /// 0x4000 at 0x8000_4000 and 0x5000 at 0x8000_5000. `headers` adds a PE
-    /// image whose debug directory names the record at RVA 0x1100.
+    /// image whose debug directory names the record at RVA 0x1100, and
+    /// `basename` is what the record at physical 0x5100 names: the fallback
+    /// discovery reads that one, the mapped page reads what the directory says.
     fn detect_twice(
         identity: &str,
         headers: bool,
+        basename: &str,
     ) -> (
         Vec<(
             String,
             Option<Arc<crate::framework::context::Module>>,
-            Option<u64>,
+            Option<image_cache::ImageFacts>,
         )>,
         std::path::PathBuf,
     ) {
@@ -794,7 +804,12 @@ mod tests {
             memory[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
         }
 
-        let record = b"RSDS0123456789abcdef\x01\0\0\0ntkrnlmp.pdb\0";
+        fn record(basename: &str) -> Vec<u8> {
+            format!("RSDS0123456789abcdef\x01\0\0\0{basename}\0").into_bytes()
+        }
+
+        let fallback = record(basename);
+        let mapped = record("ntkrnlmp.pdb");
         let mut memory = vec![0; 0x7000];
         // A 32-bit page directory at 0x2000 maps the two pages the image and
         // its record sit in.
@@ -806,9 +821,10 @@ mod tests {
         put_u32(&mut memory, 0x2000 + 0x300 * 4, 0x2001);
         put_u32(&mut memory, 0x2000 + 0x100 * 4, 0x81);
         memory[0x4000..0x4002].copy_from_slice(b"MZ");
+        memory[0x5100..0x5100 + fallback.len()].copy_from_slice(&fallback);
         if headers {
             // A mapped PE32 image: NT header at 0x80, debug directory at
-            // 0x800, and the record at RVA 0x1100, inside a 0x2000 image.
+            // 0x800, and its record at RVA 0x1100, inside a 0x2000 image.
             put_u32(&mut memory, 0x403C, 0x80);
             memory[0x4080..0x4084].copy_from_slice(b"PE\0\0");
             memory[0x4084..0x4086].copy_from_slice(&0x014Cu16.to_le_bytes());
@@ -821,15 +837,16 @@ mod tests {
             put_u32(&mut memory, optional + 96 + 6 * 8, 0x800);
             put_u32(&mut memory, optional + 96 + 6 * 8 + 4, 28);
             put_u32(&mut memory, 0x4800 + 12, 2);
-            put_u32(&mut memory, 0x4800 + 16, record.len() as u32);
+            put_u32(&mut memory, 0x4800 + 16, mapped.len() as u32);
             put_u32(&mut memory, 0x4800 + 20, 0x1100);
+            memory[0x5000..0x5000 + mapped.len()].copy_from_slice(&mapped);
         }
-        memory[0x5100..0x5100 + record.len()].copy_from_slice(record);
 
         let scratch = PathBuf::from(std::env::temp_dir()).join(format!("lazy-windows-{identity}"));
-        // A run that failed before cleaning up may have left facts from the
-        // older, physical-offset cache, so each run starts with none.
+        // A run that failed before cleaning up may have left facts behind.
         std::fs::remove_dir_all(&scratch).ok();
+        // The first run's fallback record names ntkrnlmp, so that directory is
+        // what offline lookup can read.
         let symbols = scratch.join("windows").join("ntkrnlmp.pdb");
         std::fs::create_dir_all(&symbols).unwrap();
         std::fs::write(
@@ -837,40 +854,32 @@ mod tests {
             r#"{"metadata":{"format":"6.2.0"},"base_types":{"pointer":{"size":4,"signed":false,"kind":"int","endian":"little"}},"user_types":{},"enums":{},"symbols":{}}"#,
         )
         .unwrap();
-        let previous = crate::framework::cache::directory();
-        crate::framework::cache::set(scratch.join("cache"));
 
         let finder = SymbolFinder::new(vec![scratch.clone()]);
-        let mut runs = Vec::new();
-        for _ in 0..2 {
-            let context = Arc::new(Context::new());
-            context
-                .layers
-                .add(Arc::new(BufferLayer::new("memory", memory.clone())));
-            context
-                .config
-                .set("automagic.declared_dtb", ConfigValue::Int(0x2000));
-            context.config.set(
-                "automagic.image_identity",
-                ConfigValue::Str(identity.into()),
-            );
-            let found = detect(&context, "memory", &finder).unwrap().unwrap();
-            assert!(
-                found.module_name.is_some(),
-                "the image is still identified: {:?}",
-                found.note
-            );
-            let module = context.module("kernel").ok();
-            let facts = image_cache::get(identity);
-            runs.push((
-                found.layer_name.unwrap_or_default(),
-                module,
-                facts.map(|facts| facts.banner_offset),
-            ));
-        }
-        if let Some(previous) = previous {
-            crate::framework::cache::set(previous);
-        }
+        let runs = crate::framework::cache::with_test_directory(scratch.join("cache"), || {
+            let mut runs = Vec::new();
+            for _ in 0..2 {
+                let context = Arc::new(Context::new());
+                context
+                    .layers
+                    .add(Arc::new(BufferLayer::new("memory", memory.clone())));
+                context
+                    .config
+                    .set("automagic.declared_dtb", ConfigValue::Int(0x2000));
+                context.config.set(
+                    "automagic.image_identity",
+                    ConfigValue::Str(identity.into()),
+                );
+                let found = detect(&context, "memory", &finder).unwrap().unwrap();
+                let module = context.module("kernel").ok();
+                runs.push((
+                    found.layer_name.unwrap_or_default(),
+                    module,
+                    image_cache::get(identity),
+                ));
+            }
+            runs
+        });
         (runs, scratch)
     }
 
@@ -880,14 +889,35 @@ mod tests {
     fn a_record_at_a_physical_offset_is_not_cached_but_the_virtual_one_is() {
         use std::path::PathBuf;
 
-        let (runs, scratch) = detect_twice("physical-record", true);
+        let (runs, scratch) = detect_twice("physical-record", true, "ntkrnlmp.pdb");
         assert_eq!(runs[0].1.as_ref().unwrap().offset, 0x8000_4000);
 
         // Discovery found the record at physical 0x5100, but the image that
         // owns it sits at virtual 0x8000_4000, where the record is at
         // 0x8000_5100. Only that address can be checked on the next open.
-        assert_eq!(runs[0].2, Some(0x8000_5100));
-        assert_eq!(runs[1].2, Some(0x8000_5100));
+        assert_eq!(
+            runs[0].2.as_ref().map(|facts| facts.banner_offset),
+            Some(0x8000_5100)
+        );
+        assert_eq!(
+            runs[1].2.as_ref().map(|facts| facts.banner_offset),
+            Some(0x8000_5100)
+        );
+
+        std::fs::remove_dir_all(PathBuf::from(scratch)).ok();
+    }
+
+    /// A fallback record that shares the mapped record's GUID and age but names
+    /// another PDB loads its own symbols; the mapped record is not cached, so
+    /// the next open searches where those symbols actually are.
+    #[test]
+    fn a_cache_entry_is_not_written_for_a_mapped_record_naming_another_pdb() {
+        use std::path::PathBuf;
+
+        let (runs, scratch) = detect_twice("mismatched-pdb", true, "ntoskrnl.pdb");
+        assert_eq!(runs[0].1.as_ref().unwrap().offset, 0x8000_4000);
+        assert!(runs[0].2.is_none(), "a mismatched basename is not cached");
+        assert!(runs[1].2.is_none());
 
         std::fs::remove_dir_all(PathBuf::from(scratch)).ok();
     }
@@ -898,12 +928,15 @@ mod tests {
     fn an_image_without_pe_headers_is_found_and_its_record_is_not_cached() {
         use std::path::PathBuf;
 
-        let (runs, scratch) = detect_twice("unowned-record", false);
+        let (runs, scratch) = detect_twice("unowned-record", false, "ntkrnlmp.pdb");
         for (layer, module, facts) in &runs {
             let module = module.as_ref().expect("the discovery methods find it");
             assert_eq!(module.layer_name, *layer);
             assert_eq!(module.offset, 0x8000_4000);
-            assert_eq!(*facts, None, "an unowned physical offset is never cached");
+            assert!(
+                facts.is_none(),
+                "an unowned physical offset is never cached"
+            );
         }
         std::fs::remove_dir_all(PathBuf::from(scratch)).ok();
     }
