@@ -233,24 +233,67 @@ pub struct VersionInfo {
 #[allow(dead_code)]
 const VS_FIXEDFILEINFO_SIGNATURE: u32 = 0xFEEF_04BD;
 
-/// Recover a module's file version.
-///
-/// Rather than walking the resource directory, this looks for the fixed
-/// structure's signature, which is unique enough to locate directly and avoids
-/// depending on a resource tree that may be paged out.
 /// Where an image keeps its debug records, as an address relative to its base
 /// and a length.
+///
+/// Only a directory the image's own headers describe is returned, and that
+/// directory has to end inside the image.
 pub fn debug_directory(headers: &[u8]) -> Option<(u32, u32)> {
     let nt_offset = read_u32(headers, E_LFANEW_OFFSET).ok()? as usize;
-    let optional = nt_offset + 4 + 20;
+    if headers.get(nt_offset..nt_offset + 4)? != NT_MAGIC {
+        return None;
+    }
+    let coff = nt_offset + 4;
+    let optional_size = read_u16(headers, coff + 16).ok()? as usize;
+    let optional = coff + 20;
     let magic = read_u16(headers, optional).ok()?;
-    let directories = optional + if magic == 0x20B { 112 } else { 96 };
+    // The optional header's own length has to reach the directory table, and
+    // the form of it decides where that table starts.
+    let directories = match magic {
+        0x10B if optional_size >= 224 => optional + 96,
+        0x20B if optional_size >= 240 => optional + 112,
+        _ => return None,
+    };
+    // NumberOfRvaAndSizes sits just before the table; without a debug entry
+    // there is nothing to read.
+    if read_u32(headers, directories - 4).ok()? <= 6 {
+        return None;
+    }
+    let size_of_image = read_u32(headers, optional + 56).ok()?;
+    // The headers have to be at least the bytes this parser reads.
+    if read_u32(headers, optional + 60).ok()? < 0x200 {
+        return None;
+    }
     let address = read_u32(headers, directories + 6 * 8).ok()?;
     let size = read_u32(headers, directories + 6 * 8 + 4).ok()?;
-    if address == 0 || size == 0 {
+    if address == 0 || size == 0 || address.checked_add(size)? > size_of_image {
         return None;
     }
     Some((address, size))
+}
+
+/// The debug entries a directory holds, in order, each 28 bytes.
+///
+/// `entries` is what was read from the directory the image declared, so its
+/// length decides how many are present. At most `limit` of them are considered,
+/// which is what keeps a corrupt size from causing a long walk.
+pub fn debug_entries(entries: &[u8], limit: usize) -> impl Iterator<Item = DebugEntry> + '_ {
+    entries.chunks_exact(28).take(limit).filter_map(|entry| {
+        Some(DebugEntry {
+            debug_type: read_u32(entry, 12).ok()?,
+            size_of_data: read_u32(entry, 16).ok()?,
+            address_of_raw_data: read_u32(entry, 20).ok()?,
+        })
+    })
+}
+
+/// One entry of an image's debug directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DebugEntry {
+    pub debug_type: u32,
+    pub size_of_data: u32,
+    /// For a CodeView record, where it sits relative to the image base.
+    pub address_of_raw_data: u32,
 }
 
 /// Where an image keeps its resources, as an address relative to its base and

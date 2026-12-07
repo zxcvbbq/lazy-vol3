@@ -70,6 +70,19 @@ pub fn determine_map(
     context: &Arc<Context>,
     kernel: &crate::framework::context::Module,
 ) -> Result<BTreeMap<String, Vec<(u64, u64)>>> {
+    // A kernel layer that is not an Intel one cannot hold the structure this
+    // reads, so say that rather than fail to find its symbols.
+    let layer = context.layers.get(&kernel.layer_name)?;
+    if layer
+        .as_any()
+        .downcast_ref::<crate::framework::layers::intel::IntelLayer>()
+        .is_none()
+    {
+        return Err(VolatilityError::Other(
+            "Kernel layer is not an intel layer".to_string(),
+        ));
+    }
+
     // The names of the kinds come first, because without them nothing that
     // follows can be reported.
     let kinds = context
@@ -79,12 +92,7 @@ pub fn determine_map(
         VolatilityError::Other("_MI_SYSTEM_VA_TYPE is not an enumeration".to_string())
     })?;
 
-    let page_size = context
-        .layers
-        .get(&kernel.layer_name)
-        .ok()
-        .and_then(|layer| layer.page_size())
-        .unwrap_or(0x1000);
+    let page_size = layer.page_size().unwrap_or(0x1000);
     let entry_size = context
         .symbol_space
         .get_type(&kernel.qualified("_MMPTE"))
@@ -203,4 +211,22 @@ fn collapse_runs(
         previous = Some(name);
     }
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::framework::layers::physical::BufferLayer;
+
+    #[test]
+    fn a_non_intel_layer_is_reported_before_the_symbols_it_lacks() {
+        let context = Arc::new(Context::new());
+        context
+            .layers
+            .add(Arc::new(BufferLayer::new("memory", vec![0u8; 0x1000])));
+        let kernel = crate::framework::context::Module::new("kernel", "symbols", "memory", 0);
+
+        let error = determine_map(&context, &kernel).unwrap_err();
+        assert!(error.to_string().contains("not an intel layer"), "{error}");
+    }
 }

@@ -31,12 +31,17 @@ use crate::framework::context::Context;
 use crate::framework::layers::intel::IntelLayer;
 use crate::framework::layers::scanners::{scan_layer, BytesScanner, RegExScanner};
 use crate::framework::layers::DataLayer;
+use crate::framework::symbols::windows::pe;
 
 /// The names a Windows kernel's PDB may go by.
 const KERNEL_MODULE_NAMES: &[&str] = &["ntkrnlmp", "ntkrnlpa", "ntkrpamp", "ntoskrnl"];
 
-/// How far past a candidate kernel base to look for its PDB record.
-const MAX_PDB_SIZE: u64 = 0x40_0000;
+/// The debug directory entries a candidate image may declare.
+const MAX_DEBUG_ENTRIES: usize = 16;
+/// The largest CodeView record read from a candidate image.
+const MAX_CODEVIEW_SIZE: usize = 0x400;
+
+const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
 
 /// Pages of unreadable memory to tolerate while walking back to the image header.
 const MAXIMUM_INVALID_COUNT: u32 = 100;
@@ -304,11 +309,10 @@ pub fn kernel_at(
 
 /// Re-read a kernel that a previous run already located.
 ///
-/// Both the image's header and the record naming its database are read where
-/// they were found rather than searched for again, so confirming a kernel
-/// costs two small reads instead of a scan of the whole image. A file that no
-/// longer says the same thing at those places simply fails, and the search
-/// runs as it did the first time.
+/// The image at `kernel_offset` is checked afresh, and its own debug directory
+/// has to name the record at `record_offset`. A cached pair the image no
+/// longer agrees with simply fails, and the search runs as it did the first
+/// time.
 pub fn kernel_at_known_record(
     context: &Arc<Context>,
     virtual_layer: &str,
@@ -316,15 +320,10 @@ pub fn kernel_at_known_record(
     record_offset: u64,
 ) -> Option<ValidKernel> {
     let layer = context.layers.get(virtual_layer).ok()?;
-    if layer.read(&context.layers, kernel_offset, 2, false).ok()? != b"MZ" {
-        return None;
-    }
-    let data = layer.read(&context.layers, record_offset, 64, true).ok()?;
-    let mut candidate = decode_record(&data, record_offset)?;
-    candidate.mz_offset = Some(kernel_offset);
-    Some(ValidKernel {
+    let found = at_valid_image(context, layer.as_ref(), kernel_offset)?;
+    (found.signature_offset == record_offset).then_some(ValidKernel {
         virtual_offset: kernel_offset,
-        candidate,
+        candidate: found,
     })
 }
 
@@ -335,6 +334,22 @@ fn check_kernel_offset(
     address: u64,
 ) -> Option<ValidKernel> {
     let layer = context.layers.get(virtual_layer).ok()?;
+    at_valid_image(context, layer.as_ref(), address).map(|candidate| ValidKernel {
+        virtual_offset: address,
+        candidate,
+    })
+}
+
+/// The kernel whose image is mapped at `address`, if one is.
+///
+/// The image's own debug directory names the record, so a record belonging to
+/// the image above, such as ntoskrnl's reached from hal.dll's header, cannot
+/// pass for this image's.
+fn at_valid_image(
+    context: &Arc<Context>,
+    layer: &dyn DataLayer,
+    address: u64,
+) -> Option<KernelCandidate> {
     if layer
         .read(&context.layers, address, 2, false)
         .ok()
@@ -343,26 +358,54 @@ fn check_kernel_offset(
     {
         return None;
     }
-    let found = pdbname_scan(
-        context,
-        virtual_layer,
-        address,
-        Some(address + MAX_PDB_SIZE),
-    )
-    .ok()?;
-    // The scan window can extend past this image into the next one: hal.dll
-    // sits just below ntoskrnl, so scanning from hal.dll's header reaches the
-    // kernel PDB belonging to ntoskrnl. Accepting that would make hal.dll's
-    // address the kernel base and shift every symbol, leaving the process
-    // listings empty, so only a record whose own image starts at the address
-    // being checked counts.
-    found
-        .into_iter()
-        .find(|candidate| candidate.mz_offset == Some(address))
-        .map(|candidate| ValidKernel {
-            virtual_offset: address,
-            candidate,
-        })
+
+    // The image's headers are read, then only the directory they name, then
+    // only the records that directory names, each bounded by what the previous
+    // read declared.
+    let headers = layer.read(&context.layers, address, 0x200, false).ok()?;
+    let image_end = address.checked_add(pe::parse(&headers).ok()?.size_of_image as u64)?;
+    let (directory, length) = pe::debug_directory(&headers)?;
+    let length = (length as u64).min(MAX_DEBUG_ENTRIES as u64 * 28);
+    let directory_offset = address.checked_add(directory as u64)?;
+    let directory = layer
+        .read(&context.layers, directory_offset, length as usize, true)
+        .ok()?;
+
+    for entry in pe::debug_entries(&directory, MAX_DEBUG_ENTRIES) {
+        if entry.debug_type != IMAGE_DEBUG_TYPE_CODEVIEW
+            || entry.size_of_data == 0
+            || entry.address_of_raw_data == 0
+        {
+            continue;
+        }
+        let size = (entry.size_of_data as usize).min(MAX_CODEVIEW_SIZE);
+        let Some(record_offset) = address.checked_add(entry.address_of_raw_data as u64) else {
+            continue;
+        };
+        if record_offset
+            .checked_add(size as u64)
+            .is_none_or(|end| end > image_end)
+        {
+            continue;
+        }
+        let Ok(record) = layer.read(&context.layers, record_offset, size, true) else {
+            continue;
+        };
+        if let Some(mut candidate) = decode_record(&record, record_offset) {
+            // A neighbouring image's record names a different module, and only
+            // a kernel's name can belong to a kernel base.
+            let pdb_name = candidate.pdb_name.trim_end_matches('\0');
+            if !KERNEL_MODULE_NAMES
+                .iter()
+                .any(|name| pdb_name.strip_suffix(".pdb") == Some(*name))
+            {
+                continue;
+            }
+            candidate.mz_offset = Some(address);
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 /// The kernel address recorded in the processor start block.
@@ -595,45 +638,227 @@ mod tests {
         assert_eq!(record.symbol_directory(), "windows/ntkrnlmp.pdb");
     }
 
-    /// An MZ header at `address` and a kernel PDB record further along, with
-    /// nothing in between but the record.
-    fn image_with_record(record_at: u64) -> Vec<u8> {
-        let mut data = vec![0u8; 0x20_0000];
-        data[0x1000..0x1002].copy_from_slice(b"MZ");
-        data[0x4000..0x4002].copy_from_slice(b"MZ");
-        let mut record = b"RSDS".to_vec();
-        record.extend_from_slice(&[
-            0x0C, 0x4D, 0x28, 0x89, 0xAC, 0xA6, 0x27, 0xC8, 0x4B, 0x9A, 0x44, 0xBD, 0x5A, 0xF9,
-            0x29, 0x0B,
-        ]);
-        record.extend_from_slice(&1u32.to_le_bytes());
-        record.extend_from_slice(b"ntkrnlmp.pdb\0");
-        let at = record_at as usize;
-        data[at..at + record.len()].copy_from_slice(&record);
-        data
+    const KERNEL_RECORD: &[u8] = b"RSDS0123456789abcdef\x01\0\0\0ntkrnlmp.pdb\0";
+    const HAL_RECORD: &[u8] = b"RSDS0123456789abcdef\x01\0\0\0hal.pdb\0";
+    const OPTIONAL_HEADER: usize = 0x98;
+    const DEBUG_TABLE: usize = 0x1100;
+
+    fn put_u32(data: &mut [u8], at: usize, value: u32) {
+        data[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
 
-    /// A record reached from hal.dll's header but belonging to the kernel above
-    /// it must not make hal.dll's address the kernel base.
-    #[test]
-    fn a_record_belonging_to_the_next_image_is_not_attributed_to_this_one() {
+    fn put_u64_or_u32(data: &mut [u8], at: usize, value: u64, wide: bool) {
+        if wide {
+            data[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        } else {
+            put_u32(data, at, value as u32);
+        }
+    }
+
+    fn mapped_pe(image: &mut [u8], pe32_plus: bool, debug_entries: u32) {
+        image[..2].copy_from_slice(b"MZ");
+        put_u32(image, 0x3C, 0x80);
+        image[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let (machine, magic, optional_size, directories) = if pe32_plus {
+            (0x8664u16, 0x20Bu16, 0xF0u16, 112)
+        } else {
+            (0x14Cu16, 0x10Bu16, 0xE0u16, 96)
+        };
+        image[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        image[0x94..0x96].copy_from_slice(&optional_size.to_le_bytes());
+        let optional = &mut image[OPTIONAL_HEADER..];
+        optional[..2].copy_from_slice(&magic.to_le_bytes());
+        put_u32(optional, 56, 0x3000);
+        put_u32(optional, 60, 0x200);
+        put_u32(optional, directories - 4, 16);
+        // A recognizable image-base tail, so a read at the wrong offset of
+        // that member is caught either way.
+        put_u32(optional, 92, 0x1F00_0000);
+        put_u32(optional, directories + 6 * 8, DEBUG_TABLE as u32);
+        put_u32(optional, directories + 6 * 8 + 4, 28 * debug_entries);
+    }
+
+    fn codeview(image: &mut [u8], index: usize, rva: usize, record: &[u8]) {
+        let entry = DEBUG_TABLE + index * 28;
+        put_u32(image, entry + 12, 2);
+        put_u32(image, entry + 16, record.len() as u32);
+        put_u32(image, entry + 20, rva as u32);
+        put_u32(image, entry + 24, 0x500);
+        image[rva..rva + record.len()].copy_from_slice(record);
+    }
+
+    fn memory(data: Vec<u8>) -> Arc<Context> {
         use crate::framework::layers::physical::BufferLayer;
 
         let context = Arc::new(Context::new());
-        // The record sits past the second MZ, so a scan from the first header
-        // reaches it while its own image starts at 0x4000.
-        let data = image_with_record(0x8000);
-        let layer = BufferLayer::new("memory", data);
-        context.layers.add(Arc::new(layer));
+        context
+            .layers
+            .add(Arc::new(BufferLayer::new("memory", data)));
+        context
+    }
 
-        // The scan from hal.dll's header finds the kernel's record, which
-        // belongs to 0x4000 rather than to 0x1000.
-        let found = pdbname_scan(&context, "memory", 0x1000, Some(0x1000 + MAX_PDB_SIZE))
-            .expect("the scan should run");
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].mz_offset, Some(0x4000));
+    #[test]
+    fn adjacent_hal_owns_a_different_pdb() {
+        let mut data = vec![0; 0x7000];
+        mapped_pe(&mut data[0x1000..], true, 1);
+        codeview(&mut data[0x1000..], 0, 0x2000, HAL_RECORD);
+        mapped_pe(&mut data[0x4000..], true, 1);
+        codeview(&mut data[0x4000..], 0, 0x2000, KERNEL_RECORD);
+        let context = memory(data);
 
-        // So the address being checked is not accepted as a kernel base.
         assert!(kernel_at(&context, "memory", 0x1000).is_none());
+        let found = kernel_at(&context, "memory", 0x4000).unwrap();
+        assert_eq!(found.candidate.signature_offset, 0x6000);
+        assert_eq!(found.candidate.mz_offset, Some(0x4000));
+    }
+
+    #[test]
+    fn stray_rsds_is_not_owned_by_the_candidate_image() {
+        let mut data = vec![0; 0x5000];
+        mapped_pe(&mut data[0x1000..], true, 1);
+        codeview(&mut data[0x1000..], 0, 0x2000, HAL_RECORD);
+        data[0x3200..0x3200 + KERNEL_RECORD.len()].copy_from_slice(KERNEL_RECORD);
+
+        assert!(kernel_at(&memory(data), "memory", 0x1000).is_none());
+    }
+
+    #[test]
+    fn pe32_and_pe32_plus_read_the_rva_and_confirm_only_owned_cache_offsets() {
+        for pe32_plus in [false, true] {
+            let mut data = vec![0; 0x5000];
+            let image = &mut data[0x1000..];
+            mapped_pe(image, pe32_plus, 1);
+            codeview(image, 0, 0x2000, KERNEL_RECORD);
+            image[0x500..0x500 + KERNEL_RECORD.len()].copy_from_slice(KERNEL_RECORD);
+            let context = memory(data);
+
+            assert!(kernel_at_known_record(&context, "memory", 0x1000, 0x1500).is_none());
+            let recalled = kernel_at_known_record(&context, "memory", 0x1000, 0x3000).unwrap();
+            assert_eq!(
+                recalled.candidate.symbol_file_name(),
+                "33323130353437363839616263646566-1"
+            );
+            let found = kernel_at(&context, "memory", 0x1000).unwrap();
+            assert_eq!(found.candidate.signature_offset, 0x3000);
+        }
+    }
+
+    #[test]
+    fn rejects_debug_data_outside_declared_headers_or_image() {
+        for (offset, value) in [
+            (0x3C, u32::MAX),                  // e_lfanew
+            (0x80, 0),                         // NT signature
+            (0x94, 0x70),                      // SizeOfOptionalHeader
+            (OPTIONAL_HEADER, 0x107),          // Optional-header magic
+            (OPTIONAL_HEADER + 60, 0x100),     // SizeOfHeaders
+            (OPTIONAL_HEADER + 108, 6),        // NumberOfRvaAndSizes
+            (OPTIONAL_HEADER + 160, 0x2FFC),   // Debug table crosses SizeOfImage
+            (OPTIONAL_HEADER + 164, u32::MAX), // Debug directory size
+            (DEBUG_TABLE + 20, 0x3000),        // CodeView RVA outside SizeOfImage
+        ] {
+            let mut data = vec![0; 0x6000];
+            let image = &mut data[0x1000..];
+            mapped_pe(image, true, 1);
+            codeview(image, 0, 0x2000, KERNEL_RECORD);
+            // Both locations are readable even though one is beyond SizeOfImage.
+            image[0x3000..0x3000 + KERNEL_RECORD.len()].copy_from_slice(KERNEL_RECORD);
+            put_u32(image, offset, value);
+
+            assert!(
+                kernel_at(&memory(data), "memory", 0x1000).is_none(),
+                "field at {offset:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn skips_unusable_debug_entries_before_a_valid_codeview_record() {
+        let mut data = vec![0; 0x4000];
+        let image = &mut data[0x1000..];
+        mapped_pe(image, true, 6);
+        put_u32(image, OPTIONAL_HEADER + 56, 0x5000);
+        codeview(image, 0, 0x2000, KERNEL_RECORD);
+        put_u32(image, DEBUG_TABLE + 12, 1); // A different debug type
+        codeview(image, 1, 0x2100, KERNEL_RECORD);
+        put_u32(image, DEBUG_TABLE + 28 + 20, 0x4000); // Paged out
+        codeview(image, 2, 0x2200, KERNEL_RECORD);
+        // A record that would run past the image's declared end.
+        put_u32(image, DEBUG_TABLE + 2 * 28 + 16, u32::MAX);
+        put_u32(image, DEBUG_TABLE + 2 * 28 + 20, 0x4FF0);
+        codeview(image, 3, 0x2300, b"NB10");
+        codeview(image, 4, 0x2400, HAL_RECORD);
+        codeview(image, 5, 0x2500, KERNEL_RECORD);
+
+        let found = kernel_at(&memory(data), "memory", 0x1000).unwrap();
+        assert_eq!(found.candidate.signature_offset, 0x3500);
+    }
+
+    #[test]
+    fn debug_directory_uses_the_pe32_and_pe32_plus_offsets() {
+        for pe32_plus in [false, true] {
+            let mut data = vec![0; 0x2000];
+            let image = &mut data;
+            mapped_pe(image, pe32_plus, 2);
+            let tail = if pe32_plus {
+                0x1F00_0000u64
+            } else {
+                0x0100_0000u64
+            };
+            let image_base = if pe32_plus { 24 } else { 28 };
+            put_u64_or_u32(&mut image[OPTIONAL_HEADER..], image_base, tail, pe32_plus);
+            let parsed = crate::framework::symbols::windows::pe::parse(image).unwrap();
+            assert_eq!(parsed.image_base, tail, "PE32+ = {pe32_plus}");
+            assert_eq!(
+                crate::framework::symbols::windows::pe::debug_directory(image),
+                Some((DEBUG_TABLE as u32, 56))
+            );
+        }
+    }
+
+    #[test]
+    fn limits_debug_directory_entries_examined() {
+        let mut data = vec![0; 0x4000];
+        let image = &mut data[0x1000..];
+        mapped_pe(image, true, 17);
+        codeview(image, 16, 0x2000, KERNEL_RECORD);
+
+        assert!(kernel_at(&memory(data), "memory", 0x1000).is_none());
+    }
+
+    #[test]
+    fn fixed_and_slow_scans_can_find_an_image_without_readable_pe_headers() {
+        use crate::framework::layers::intel::WINDOWS_INTEL;
+
+        let mut data = vec![0; 0x7000];
+        put_u32(&mut data, 0x1800, 0x2001); // Page directory entry for 0x8000_0000
+        put_u32(&mut data, 0x2010, 0x4001);
+        put_u32(&mut data, 0x2014, 0x5001);
+        data[0x4000..0x4002].copy_from_slice(b"MZ");
+        data[0x5000..0x5000 + KERNEL_RECORD.len()].copy_from_slice(KERNEL_RECORD);
+        let context = memory(data);
+        context.layers.add(Arc::new(IntelLayer::new(
+            "virtual",
+            "memory",
+            0x1000,
+            WINDOWS_INTEL,
+        )));
+
+        let fixed = method_fixed_mapping(&context, "virtual", "memory").unwrap();
+        let slow = method_slow_scan(&context, "virtual", "memory").unwrap();
+        assert_eq!(fixed.virtual_offset, 0x8000_4000);
+        assert_eq!(fixed.candidate.signature_offset, 0x5000);
+        assert_eq!(slow.virtual_offset, 0x8000_4000);
+        assert_eq!(slow.candidate.signature_offset, 0x8000_5000);
+        for found in [fixed, slow] {
+            assert!(
+                kernel_at_known_record(
+                    &context,
+                    "virtual",
+                    found.virtual_offset,
+                    found.candidate.signature_offset,
+                )
+                .is_none()
+            );
+        }
     }
 }
