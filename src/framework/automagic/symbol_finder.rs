@@ -213,6 +213,13 @@ pub(super) fn resolve_banner(
                     Err(error) => log::warn!("Could not read {}: {error}", location.display()),
                 }
             }
+            if sub_path == "linux"
+                && let Some(folder) = &finder.linux_build_dir
+                && let Some(symbols) = super::linux_build::installed(folder, &found.banner)
+            {
+                matched = Some(BannerMatch { found, symbols: Some(symbols), note: None });
+                return false;
+            }
         }
         candidates.push(found);
         true

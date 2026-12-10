@@ -14,7 +14,10 @@ pub mod remote_isf;
 pub mod stacker;
 pub mod windows;
 pub mod linux;
+mod linux_build;
 pub mod mac;
+
+pub use linux_build::BuildProgress;
 pub mod symbol_finder;
 
 pub use remote_isf::RemoteIndex;
@@ -35,6 +38,7 @@ use crate::framework::symbols::intermed::SymbolFinder;
 pub enum OpenPhase {
     Stacking,
     Probing(OperatingSystem),
+    BuildingLinuxSymbols(BuildProgress),
     Ready,
 }
 
@@ -82,7 +86,7 @@ pub fn run(
     image: &Path,
     finder: &SymbolFinder,
 ) -> Result<AutomagicResult> {
-    run_with_progress(context, image, finder, |_| {})
+    run_with_progress(context, image, finder, |_| true)
 }
 
 /// Run the full automagic chain, reporting each stage as it starts.
@@ -90,7 +94,7 @@ pub(crate) fn run_with_progress(
     context: &Arc<Context>,
     image: &Path,
     finder: &SymbolFinder,
-    mut progress: impl FnMut(OpenPhase),
+    mut progress: impl FnMut(OpenPhase) -> bool,
 ) -> Result<AutomagicResult> {
     progress(OpenPhase::Stacking);
     let mut result = stack_only(context, image)?;
@@ -107,15 +111,11 @@ pub(crate) fn run_with_progress(
 }
 
 /// Resolve the kernel over the layers already registered in the context.
-pub(crate) fn resolve(context: &Arc<Context>, finder: &SymbolFinder, result: &mut AutomagicResult) {
-    resolve_with_progress(context, finder, result, &mut |_| {})
-}
-
-fn resolve_with_progress(
+pub(crate) fn resolve_with_progress(
     context: &Arc<Context>,
     finder: &SymbolFinder,
     result: &mut AutomagicResult,
-    progress: &mut impl FnMut(OpenPhase),
+    progress: &mut impl FnMut(OpenPhase) -> bool,
 ) {
     result.notes.truncate(1);
     let remembered = context.config.get_string("automagic.image_identity")
@@ -127,6 +127,7 @@ fn resolve_with_progress(
         systems[..=index].rotate_right(1);
     }
     let mut selected: Option<(OperatingSystem, DetectedOs)> = None;
+    let mut missing_linux_banner = None;
     for system in systems {
         progress(OpenPhase::Probing(system));
         let physical = &result.physical_layer;
@@ -136,7 +137,7 @@ fn resolve_with_progress(
                     .filter(|_| result.operating_system == OperatingSystem::Windows);
                 windows::detect_with_layer(context, physical, finder, existing)
             }
-            OperatingSystem::Linux => linux::detect(context, physical, finder),
+            OperatingSystem::Linux => linux::detect_with_missing_banner(context, physical, finder, &mut missing_linux_banner),
             OperatingSystem::Mac => mac::detect(context, physical, finder),
             OperatingSystem::Any => unreachable!(),
         };
@@ -158,10 +159,28 @@ fn resolve_with_progress(
             Err(error) => result.notes.push(format!("{} detection failed: {error}", system.as_str())),
         }
     }
-    let Some((system, found)) = selected else {
+    let Some((system, mut found)) = selected else {
         result.notes.push("Could not identify the operating system; only generic plugins are available".into());
         return;
     };
+    if system == OperatingSystem::Linux && found.module_name.is_none()
+        && let (Some(folder), Some(banner)) = (&finder.linux_build_dir, missing_linux_banner)
+        && progress(OpenPhase::BuildingLinuxSymbols(BuildProgress::FindingLocal))
+    {
+        match linux_build::build(context, &result.physical_layer, finder, folder, &banner, &mut |stage| {
+            progress(OpenPhase::BuildingLinuxSymbols(stage));
+        }) {
+            Ok(symbols) => {
+                progress(OpenPhase::BuildingLinuxSymbols(BuildProgress::Loading));
+                result.notes.push(format!("Built Linux symbols at {}", symbols.0.display()));
+                match linux::load_symbols(context, &result.physical_layer, &banner, symbols, linux::remembered_image(context).as_ref()) {
+                    Ok(detected) => found = detected,
+                    Err(error) => result.notes.push(format!("Could not load generated Linux symbols: {error}")),
+                }
+            }
+            Err(error) => result.notes.push(format!("Linux symbol build failed: {error}")),
+        }
+    }
     result.operating_system = system;
     result.kernel_layer = found.layer_name;
     result.kernel_module = found.module_name;

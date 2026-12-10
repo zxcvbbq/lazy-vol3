@@ -139,7 +139,7 @@ where
 /// the header says how long that payload is. A chance match on the name is
 /// rejected here rather than by the caller.
 fn read_note(context: &Arc<Context>, layer_name: &str, offset: u64) -> Option<Note> {
-    let note = offset - ELF_NOTE_SIZE;
+    let note = offset.checked_sub(ELF_NOTE_SIZE)?;
     let header = context
         .layers
         .read(layer_name, note, ELF_NOTE_SIZE as usize, false)
@@ -148,7 +148,7 @@ fn read_note(context: &Arc<Context>, layer_name: &str, offset: u64) -> Option<No
     let payload_size = u32::from_le_bytes(header[4..8].try_into().unwrap());
     let note_type = u32::from_le_bytes(header[8..12].try_into().unwrap());
     // The name length counts the terminator but not the padding.
-    if name_size as usize != NOTE_NAME.len() - 1 || note_type != 0 || payload_size == 0 {
+    if name_size as usize != NOTE_NAME.len() - 1 || note_type != 0 || !(1..=65536).contains(&payload_size) {
         return None;
     }
 

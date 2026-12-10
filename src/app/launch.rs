@@ -28,6 +28,10 @@ pub struct Launch {
 impl Launch {
     pub(crate) fn symbol_finder(&self) -> SymbolFinder {
         let mut finder = SymbolFinder::with_defaults();
+        finder.linux_build_dir = Some(
+            self.image.parent().filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new(".")).to_owned(),
+        );
         if let Some(custom) = &self.custom {
             finder.add_custom_path(custom.clone());
         }

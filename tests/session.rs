@@ -162,6 +162,45 @@ fn a_run_does_not_leave_its_layers_for_the_next() {
 }
 
 #[test]
+fn reopening_linux_loads_a_generated_isf_beside_the_capture() {
+    use lazy_vol3::app::Session;
+    use lazy_vol3::framework::automagic::OpenPhase;
+    use sha2::{Digest, Sha256};
+
+    let root = Scratch::new();
+    let image = root.0.join("capture.raw");
+    let banner = "Linux version 6.71.19-lazy-session #1 SMP";
+    let mut capture = vec![0; 0x6000];
+    capture[0x4000..0x4000 + banner.len()].copy_from_slice(banner.as_bytes());
+    capture[0x2004..0x200d].copy_from_slice(b"swapper/0");
+    fs::write(&image, capture).unwrap();
+
+    let hash = hex::encode(Sha256::digest(banner));
+    let output = root.0.join(format!("lazy-vol3-linux-{hash}.json.xz"));
+    let value = serde_json::json!({
+        "base_types": {"int": {"kind": "int", "size": 4, "signed": true, "endian": "little"}},
+        "user_types": {"task_struct": {"kind": "struct", "size": 20, "fields": {
+            "pid": {"offset": 0, "type": {"kind": "base", "name": "int"}},
+            "comm": {"offset": 4, "type": {"kind": "base", "name": "int"}}
+        }}},
+        "symbols": {
+            "linux_banner": {"address": 0xffff_ffff_8000_4000_u64, "constant_data": STANDARD.encode(banner)},
+            "init_task": {"address": 0xffff_ffff_8000_2000_u64},
+            "init_top_pgt": {"address": 0xffff_ffff_8000_3000_u64}
+        }
+    });
+    let mut packed = xz2::write::XzEncoder::new(fs::File::create(&output).unwrap(), 1);
+    serde_json::to_writer(&mut packed, &value).unwrap();
+    packed.finish().unwrap();
+
+    let session = Session::open_with_progress(Launch { image, custom: None, offline: true }, |phase| {
+        assert!(!matches!(phase, OpenPhase::BuildingLinuxSymbols(_)));
+    }).unwrap();
+    assert_eq!(session.result().operating_system, OperatingSystem::Linux);
+    assert!(session.result().kernel_module.is_some(), "{:?}", session.result().notes);
+}
+
+#[test]
 fn custom_must_be_an_existing_directory() {
     let root = Scratch::new();
     let image = root.0.join("capture.raw");

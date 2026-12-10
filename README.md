@@ -26,7 +26,7 @@ cd lazy-vol3
 cargo build --release --locked
 ```
 
-The executable is `target/release/lazy-vol3` on Linux and macOS, or `target\release\lazy-vol3.exe` on Windows. Run it directly or put it on your `PATH` to use the commands above. The release workflow targets Windows x86-64, Linux x86-64 and ARM64, and macOS x86-64 and ARM64. Each published archive includes the executable, README, license, and build information, with a separate SHA-256 checksum.
+The executable is `target/release/lazy-vol3` on Linux and macOS, or `target\release\lazy-vol3.exe` on Windows. Run it directly or put it on your `PATH` to use the commands above. The release workflow targets Windows x86-64, Linux x86-64 and ARM64, and macOS x86-64 and ARM64. Each published archive includes the executable, its `dwarf2json` companion, the README, licenses, and build information, with a separate SHA-256 checksum.
 
 ## Capture and kernel support
 
@@ -49,7 +49,15 @@ lazy-vol3 capture.raw --custom "/path/to/symbols"
 lazy-vol3 capture.raw --custom "/path/to/symbols" --offline
 ```
 
-`--custom` searches the supplied folder before the default locations. It accepts loose Intermediate Symbol Format (ISF) files or a Volatility-style folder containing `windows/`, `linux/`, or `mac/`. ISFs can be plain `.json` or compressed as `.json.xz`, `.json.gz`, or `.json.bz2`. `--offline` limits lookup to local files and the cache. Press `i` to see the paths and lookup status, or `r` to retry after adding symbols without reopening the capture.
+`--custom` searches the supplied folder before the default locations. It accepts loose Intermediate Symbol Format (ISF) files or a Volatility-style folder containing `windows/`, `linux/`, or `mac/`. ISFs can be plain `.json` or compressed as `.json.xz`, `.json.gz`, or `.json.bz2`. `--offline` limits lookup and symbol building to local files and the cache. Press `i` to see the paths and lookup status, or `r` to retry after adding symbols without reopening the capture.
+
+### Automatic Linux symbol building
+
+When the existing sources have no matching ISF for an x86 Linux capture, lazy-vol3 looks for a `vmlinux` with DWARF beside the capture, in `--custom` and the symbol folders, and in standard Linux debug directories. Online, it can also fetch kernel debug data by the capture's build ID, including from Arch Linux and openSUSE debuginfod servers, or find debug packages for Ubuntu, Debian, Parrot, Kali, Fedora, CentOS, Rocky Linux, and AlmaLinux. Availability depends on the distribution keeping the exact kernel build online. If the search fails, put the matching `vmlinux` or `vmlinux-<kernel-release>` beside the capture and press `r`.
+
+The capture header shows the search, download, extraction, conversion, and verification stages. lazy-vol3 uses `dwarf2json` to convert the kernel's DWARF, checks the full kernel banner, and saves a `lazy-vol3-linux-<hash>.json.xz` beside the capture. It loads the ISF in the current session and reuses it on later opens. Downloads and intermediate files use temporary storage. Downloaded packages can be large and converting kernel DWARF can use several gigabytes of RAM.
+
+Keep `dwarf2json` beside the app when unpacking a release. For source builds, install it with `go install github.com/volatilityfoundation/dwarf2json@v0.9.0` and make it available on `PATH`, or set `LAZY_VOL3_DWARF2JSON` to the converter's executable path.
 
 Default search locations include `VOLRS_SYMBOL_PATH` (colon-separated), `$XDG_DATA_HOME/vol-rs/symbols` or `$HOME/.local/share/vol-rs/symbols`, and bundled symbols. The cache uses the first configured location below:
 
@@ -73,7 +81,7 @@ Default search locations include `VOLRS_SYMBOL_PATH` (colon-separated), `$XDG_DA
 | Results | `Enter` | Open the full cell value. Scroll with the arrow and page keys; return with `Esc` or `Enter`. |
 | Results | `e` | Choose an export format and save the completed results to a new file. |
 | Workspace | `i`, `r` | Open capture details or retry symbol lookup. |
-| Workspace | `q` or `Ctrl+C` | Quit after any active plugin run or export finishes. |
+| Workspace | `q` or `Ctrl+C` | Quit after any active plugin run, export, or symbol build finishes. |
 
 Search is literal and case-insensitive, including multiline cells. Tree results keep surrounding branches visible for context without counting those rows as matches. Changing plugins or running a plugin again clears its previous results and search. While editing text, `Ctrl+U` clears the field; `Enter` finishes editing, and `Esc` cancels an option edit.
 

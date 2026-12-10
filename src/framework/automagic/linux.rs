@@ -19,7 +19,8 @@ use crate::framework::context::{Context, Module};
 use crate::framework::layers::intel::{
     INTEL, INTEL_32E, INTEL_PAE, IntelLayer, LINUX_INTEL, LINUX_INTEL_32E,
 };
-use crate::framework::symbols::intermed::{create_table, SymbolFinder};
+use crate::framework::symbols::intermed::{create_table, SymbolFinder, SymbolLocation};
+use crate::framework::symbols::isf::IsfFile;
 
 /// The banner prefix every Linux kernel writes.
 const BANNER_PREFIX: &str = "Linux version ";
@@ -37,30 +38,51 @@ pub fn detect(
     physical_layer: &str,
     finder: &SymbolFinder,
 ) -> Result<Option<DetectedOs>> {
-    // What was learned about this image before, if it is the same image. It is
-    // checked rather than trusted: the banner has to still be at the offset it
-    // was found, and the shifts have to come out the same when re-derived from
-    // the task they were measured against.
-    let remembered = context
-        .config
-        .get_string("automagic.image_identity")
-        .and_then(|identity| image_cache::get(&identity))
-        .filter(|facts| facts.operating_system == "linux");
+    detect_with_missing_banner(context, physical_layer, finder, &mut None)
+}
 
+pub(super) fn detect_with_missing_banner(
+    context: &Arc<Context>,
+    physical_layer: &str,
+    finder: &SymbolFinder,
+    missing_banner: &mut Option<FoundBanner>,
+) -> Result<Option<DetectedOs>> {
+    let remembered = remembered_image(context);
     let confirmed = remembered.as_ref().and_then(|facts| confirm_banner(context, physical_layer, facts));
     let Some(matched) = resolve_banner(context, physical_layer, finder, "linux", BANNER_PREFIX, confirmed, |_| true)? else {
         return Ok(None);
     };
-    let found = matched.found;
-    let missing = |note: String| Some(DetectedOs {
+    if let Some(symbols) = matched.symbols {
+        return load_symbols(context, physical_layer, &matched.found, symbols, remembered.as_ref()).map(Some);
+    }
+    let note = matched.note.unwrap_or_else(|| "No matching symbol file".into());
+    let detected = missing(&matched.found, note);
+    *missing_banner = Some(matched.found);
+    Ok(Some(detected))
+}
+
+pub(super) fn remembered_image(context: &Context) -> Option<image_cache::ImageFacts> {
+    context.config.get_string("automagic.image_identity")
+        .and_then(|identity| image_cache::get(&identity))
+        .filter(|facts| facts.operating_system == "linux")
+}
+
+fn missing(found: &FoundBanner, note: String) -> DetectedOs {
+    DetectedOs {
         layer_name: None,
         module_name: None,
         supported: true,
         note: Some(format!("{}: {note}", found.banner)),
-    });
-    let Some((location, file)) = matched.symbols else {
-        return Ok(missing(matched.note.unwrap_or_else(|| "No matching symbol file".into())));
-    };
+    }
+}
+
+pub(super) fn load_symbols(
+    context: &Arc<Context>,
+    physical_layer: &str,
+    found: &FoundBanner,
+    (location, file): (SymbolLocation, IsfFile),
+    remembered: Option<&image_cache::ImageFacts>,
+) -> Result<DetectedOs> {
     log::info!(
         "Matched banner '{}' to symbols at {}",
         found.banner,
@@ -98,14 +120,14 @@ pub fn detect(
             Ok(shifts) => shifts,
             Err(error) => {
                 context.symbol_space.remove(&table_name);
-                return Ok(missing(format!("Could not determine the ASLR shift: {error}")));
+                return Ok(missing(found, format!("Could not determine the ASLR shift: {error}")));
             }
         },
     };
     log::debug!("Finding the ASLR shift took {:?}", started.elapsed());
     let Some(shifts) = shifts else {
         context.symbol_space.remove(&table_name);
-        return Ok(missing("Could not determine the ASLR shift".into()));
+        return Ok(missing(found, "Could not determine the ASLR shift".into()));
     };
 
     // Kernels from 4.13 renamed the top-level page table. Try each name
@@ -121,7 +143,7 @@ pub fn detect(
 
     let Some(dtb_symbol) = dtb_symbol else {
         context.symbol_space.remove(&table_name);
-        return Ok(missing("Symbol file names no top-level page table".into()));
+        return Ok(missing(found, "Symbol file names no top-level page table".into()));
     };
 
     let symbol = context
@@ -132,7 +154,7 @@ pub fn detect(
     // translated, plus the physical shift.
     let Some(unshifted) = virtual_to_physical(symbol.address, pointer_size) else {
         context.symbol_space.remove(&table_name);
-        return Ok(missing("Could not locate the top-level page table".into()));
+        return Ok(missing(found, "Could not locate the top-level page table".into()));
     };
     let dtb = unshifted.wrapping_add(shifts.physical);
 
@@ -245,12 +267,12 @@ pub fn detect(
             },
         );
     }
-    Ok(Some(DetectedOs {
+    Ok(DetectedOs {
         layer_name: Some(layer_name),
         module_name: Some(module_name),
         supported: true,
         note: Some(format!("Kernel symbols: {}", location.display())),
-    }))
+    })
 }
 
 /// How far the running kernel is shifted from the addresses in its symbol file.

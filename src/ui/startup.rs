@@ -3,10 +3,10 @@
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
-    sync::mpsc::{self, Receiver},
+    sync::{Arc, Mutex, mpsc::{self, Receiver, Sender}},
 };
 
-use crate::app::{Launch, Session, reload_symbols};
+use crate::app::{Launch, Session, reload_with_progress};
 use crate::framework::{automagic::OpenPhase, cache, plugins::OperatingSystem};
 use crate::{Result, VolatilityError};
 
@@ -25,6 +25,14 @@ pub(super) struct Startup {
     retry: bool,
     retry_error: Option<String>,
     job: Option<Job<Result<Opened>>>,
+    build: Arc<Mutex<BuildState>>,
+}
+
+#[derive(PartialEq, Eq)]
+enum BuildState {
+    Pending,
+    Running,
+    Closed,
 }
 
 enum OpenUpdate {
@@ -52,6 +60,7 @@ impl Startup {
             retry: false,
             retry_error: None,
             job: None,
+            build: Arc::new(Mutex::new(BuildState::Pending)),
         }
     }
 
@@ -65,11 +74,12 @@ impl Startup {
         let mut startup = Self::new(&options);
         let (sender, updates) = mpsc::channel();
         startup.updates = Some(updates);
+        let build = startup.build.clone();
         startup.job = Some(Job::start(move || {
             let finder = options.symbol_finder();
             let _ = sender.send(OpenUpdate::Paths(finder.base_paths().to_vec()));
             let session = Session::open_with_finder(options, finder, |phase| {
-                let _ = sender.send(OpenUpdate::Phase(phase));
+                report(&sender, &build, phase)
             })?;
             Ok(Opened {
                 session,
@@ -82,8 +92,15 @@ impl Startup {
     pub(super) fn retry(&mut self, mut session: Session) {
         self.retry = true;
         self.retry_error = None;
+        self.phase = None;
+        let (sender, updates) = mpsc::channel();
+        self.updates = Some(updates);
+        *self.build.lock().unwrap() = BuildState::Pending;
+        let build = self.build.clone();
         self.job = Some(Job::start(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| reload_symbols(&mut session)))
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                reload_with_progress(&mut session, |phase| report(&sender, &build, phase))
+            }))
                 .unwrap_or_else(|payload| Err(panic_error(payload.as_ref())));
             Ok(Opened {
                 session,
@@ -96,6 +113,10 @@ impl Startup {
         self.job.is_some() && !self.retry
     }
 
+    pub(super) fn is_building_symbols(&self) -> bool {
+        self.job.is_some() && *self.build.lock().unwrap() == BuildState::Running
+    }
+
     pub(super) fn update(&mut self) -> bool {
         let Some(updates) = &self.updates else {
             return false;
@@ -104,7 +125,12 @@ impl Startup {
         for update in updates.try_iter() {
             match update {
                 OpenUpdate::Paths(paths) => self.paths = paths,
-                OpenUpdate::Phase(phase) => self.phase = Some(phase),
+                OpenUpdate::Phase(phase) => {
+                    if matches!(phase, OpenPhase::BuildingLinuxSymbols(_)) {
+                        self.os = OperatingSystem::Linux;
+                    }
+                    self.phase = Some(phase);
+                }
             }
             changed = true;
         }
@@ -146,10 +172,9 @@ impl Startup {
     }
 
     pub(super) fn status(&self) -> String {
-        if self.retry {
-            return "Retrying symbols…".into();
-        }
         match self.phase {
+            Some(OpenPhase::BuildingLinuxSymbols(stage)) => stage.status().into(),
+            _ if self.retry => "Retrying symbols…".into(),
             Some(OpenPhase::Ready) if self.retry_error.is_some() => {
                 "Symbol retry failed · i details".into()
             }
@@ -191,8 +216,29 @@ impl Startup {
         details.push(if self.offline {
             "  Offline · local files and cache only".into()
         } else {
-            "  Online · Microsoft PDB or Linux/macOS symbol index after a local miss".into()
+            "  Online · Microsoft PDB or Linux/macOS index, then Linux kernel debug sources".into()
         });
         details.join("\n")
     }
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        let state = std::mem::replace(&mut *self.build.lock().unwrap(), BuildState::Closed);
+        if state == BuildState::Running && let Some(job) = self.job.take() {
+            let _ = job.join();
+        }
+    }
+}
+
+fn report(sender: &Sender<OpenUpdate>, build: &Mutex<BuildState>, phase: OpenPhase) -> bool {
+    if matches!(phase, OpenPhase::BuildingLinuxSymbols(_)) {
+        let mut state = build.lock().unwrap();
+        if *state == BuildState::Closed {
+            return false;
+        }
+        *state = BuildState::Running;
+    }
+    let _ = sender.send(OpenUpdate::Phase(phase));
+    true
 }

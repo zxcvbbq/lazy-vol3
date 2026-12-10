@@ -211,6 +211,8 @@ impl App {
             "Quit pending · waiting for the export to finish"
         } else if self.quit_requested && self.worker.is_busy() {
             "Quit pending · waiting for the plugin to finish writing"
+        } else if self.quit_requested && self.startup.is_building_symbols() {
+            "Quit pending · waiting for the symbol build to finish"
         } else if let Some(prompt) = &self.export_prompt {
             match prompt {
                 ExportPrompt::Format(_) => "↑/↓ choose format   Enter next   Esc cancel",

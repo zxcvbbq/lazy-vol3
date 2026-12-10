@@ -5,3 +5,4 @@ pub mod session;
 
 pub use launch::Launch;
 pub use session::{Session, open, reload_symbols};
+pub(crate) use session::reload_with_progress;

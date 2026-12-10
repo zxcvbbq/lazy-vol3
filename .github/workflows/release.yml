@@ -69,13 +69,38 @@ jobs:
         # Bundle liblzma so macOS archives do not depend on a Homebrew path.
         run: cargo build --release --locked --features xz2/static,columnar-export --target ${{ matrix.target }}
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build the dwarf2json companion
+        shell: bash
+        run: |
+          case "$PLATFORM" in
+            linux-*) goos=linux; suffix= ;;
+            macos-*) goos=darwin; suffix= ;;
+            windows-*) goos=windows; suffix=.exe ;;
+          esac
+          case "$PLATFORM" in
+            *-x86_64) goarch=amd64 ;;
+            *-arm64)  goarch=arm64 ;;
+          esac
+          source=$(go mod download -json github.com/volatilityfoundation/dwarf2json@v0.9.0 | jq -er '.Dir')
+          GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go -C "$source" build -mod=readonly -trimpath \
+            -o "$PWD/dwarf2json$suffix" .
+          cp "$source/LICENSE.txt" LICENSE-dwarf2json.txt
+          flags=$(go mod download -json github.com/spf13/pflag@v1.0.5 | jq -er '.Dir')
+          cp "$flags/LICENSE" LICENSE-pflag.txt
+          cp "$(go env GOROOT)/LICENSE" LICENSE-Go.txt
+
       - name: Stage release documentation and licenses
         shell: pwsh
         run: |
           $tag = $env:RELEASE_TAG -creplace '[^a-zA-Z0-9._-]', '-'
           $name = "lazy-vol3-$tag-$env:PLATFORM"
           New-Item -ItemType Directory -Path $name | Out-Null
-          Copy-Item -LiteralPath README.md -Destination $name
+          Copy-Item -LiteralPath README.md, LICENSE-dwarf2json.txt, LICENSE-pflag.txt, LICENSE-Go.txt -Destination $name
           # Keep the tracked LICENSE bytes even on checkouts with CRLF conversion.
           git -c core.autocrlf=false checkout-index "--prefix=$name/" -- LICENSE
           if ($LASTEXITCODE -ne 0) { throw 'Could not stage the project LICENSE' }
@@ -100,8 +125,12 @@ jobs:
               }
             }
           }
-          # Include the original terms for additional code used by columnar exports.
+          # Include the original terms for columnar exports and kernel debug packages.
           $licenses = [ordered]@{
+            'object' = @('LICENSE-MIT', 'LICENSE-OBJECT.txt')
+            'ruzstd' = @('LICENSE', 'LICENSE-RUZSTD.txt')
+            'tar' = @('LICENSE-MIT', 'LICENSE-TAR.txt')
+            'filetime' = @('LICENSE-MIT', 'LICENSE-FILETIME.txt')
             'arrow-array' = @('LICENSE-MIT', 'LICENSE-CHRONOUTIL.txt')
             'twox-hash' = @('LICENSE.txt', 'LICENSE-TWOX-HASH.txt')
             'ahash' = @('LICENSE-MIT', 'LICENSE-AHASH.txt')
@@ -114,6 +143,9 @@ jobs:
             'seq-macro' = @('LICENSE-MIT', 'LICENSE-SEQ-MACRO.txt')
             'tiny-keccak' = @('LICENSE', 'LICENSE-TINY-KECCAK.txt')
             'zerocopy-derive' = @('LICENSE-MIT', 'LICENSE-ZEROCOPY-DERIVE.txt')
+          }
+          if ($env:PLATFORM -notlike 'windows-*') {
+            $licenses['xattr'] = @('LICENSE-MIT', 'LICENSE-XATTR.txt')
           }
           foreach ($entry in $licenses.GetEnumerator()) {
             $crate, $version = $entry.Key -split '@', 2
@@ -143,7 +175,7 @@ jobs:
         shell: bash
         run: |
           name="$ARCHIVE_DIR"
-          cp "target/$TARGET/release/lazy-vol3" "$name/"
+          cp "target/$TARGET/release/lazy-vol3" dwarf2json "$name/"
           printf 'tag %s\ncommit %s\nplatform %s\ntarget %s\n' \
             "$RELEASE_TAG" "$(git rev-parse HEAD)" "$PLATFORM" "$TARGET" > "$name/BUILD-INFO"
           tar -czf "$name.tar.gz" "$name"
@@ -155,7 +187,7 @@ jobs:
         run: |
           $name = $env:ARCHIVE_DIR
           $archive = "$name.zip"
-          Copy-Item "target/$env:TARGET/release/lazy-vol3.exe" $name
+          Copy-Item "target/$env:TARGET/release/lazy-vol3.exe", dwarf2json.exe $name
           $commit = git rev-parse HEAD
           "tag $env:RELEASE_TAG`ncommit $commit`nplatform $env:PLATFORM`ntarget $env:TARGET" |
             Out-File -Encoding utf8 "$name/BUILD-INFO"

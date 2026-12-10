@@ -276,11 +276,12 @@ impl SymbolLocation {
 pub struct SymbolFinder {
     base_paths: Vec<PathBuf>,
     custom: Option<PathBuf>,
+    pub(crate) linux_build_dir: Option<PathBuf>,
 }
 
 impl SymbolFinder {
     pub fn new(base_paths: Vec<PathBuf>) -> Self {
-        Self { base_paths, custom: None }
+        Self { base_paths, ..Self::default() }
     }
 
     pub fn with_defaults() -> Self {

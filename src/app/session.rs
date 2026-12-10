@@ -30,16 +30,19 @@ impl Session {
     /// The same, reporting each stage of the initial analysis to the screen.
     pub fn open_with_progress(
         options: Launch,
-        progress: impl FnMut(automagic::OpenPhase),
+        mut progress: impl FnMut(automagic::OpenPhase),
     ) -> Result<Self> {
         let finder = options.symbol_finder();
-        Self::open_with_finder(options, finder, progress)
+        Self::open_with_finder(options, finder, |phase| {
+            progress(phase);
+            true
+        })
     }
 
     pub(crate) fn open_with_finder(
         options: Launch,
         finder: SymbolFinder,
-        progress: impl FnMut(automagic::OpenPhase),
+        progress: impl FnMut(automagic::OpenPhase) -> bool,
     ) -> Result<Self> {
         options.validate()?;
         let context = Arc::new(Context::new());
@@ -116,10 +119,17 @@ pub fn open(options: Launch) -> Result<Session> {
 
 /// Recheck symbol sources while keeping the capture and its layers open.
 pub fn reload_symbols(session: &mut Session) -> Result<()> {
+    reload_with_progress(session, |_| true)
+}
+
+pub(crate) fn reload_with_progress(
+    session: &mut Session,
+    mut progress: impl FnMut(automagic::OpenPhase) -> bool,
+) -> Result<()> {
     if session.result.kernel_module.is_some() {
         return Ok(());
     }
-    automagic::resolve(&session.context, &session.finder, &mut session.result);
+    automagic::resolve_with_progress(&session.context, &session.finder, &mut session.result, &mut progress);
     if session.result.kernel_module.is_some() {
         return Ok(());
     }

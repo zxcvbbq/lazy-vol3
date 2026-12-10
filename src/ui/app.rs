@@ -255,7 +255,7 @@ impl App {
     }
 
     fn can_exit(&self) -> bool {
-        self.quit_requested && !self.busy()
+        self.quit_requested && !self.busy() && !self.startup.is_building_symbols()
     }
 
     fn key(&mut self, key: KeyEvent) {
