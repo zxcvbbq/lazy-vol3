@@ -6,9 +6,13 @@ Open a memory capture once, then run Volatility-compatible plugins against it in
 
 ## Quick start
 
+Download the archive for your OS and CPU from [GitHub Releases](https://github.com/zxcvbbq/lazy-vol3/releases), then extract it and run the executable from a terminal.
+
 ```sh
-lazy-vol3 capture.raw
+./lazy-vol3 capture.raw
 ```
+
+On Windows, run `.\lazy-vol3.exe capture.raw` in PowerShell.
 
 1. Press `/` in the plugin list to filter by name. Press `Enter` to finish filtering, then select a plugin and press `Enter` to open its **Options**.
 2. Set any plugin options and choose an output directory for files the plugin writes. Press `F5` or `x` to run it.
@@ -26,7 +30,7 @@ cd lazy-vol3
 cargo build --release --locked
 ```
 
-The executable is `target/release/lazy-vol3` on Linux and macOS, or `target\release\lazy-vol3.exe` on Windows. Run it directly or put it on your `PATH` to use the commands above. The release workflow targets Windows x86-64, Linux x86-64 and ARM64, and macOS x86-64 and ARM64. Each published archive includes the executable, its `dwarf2json` companion, the README, licenses, and build information, with a separate SHA-256 checksum.
+The executable is `target/release/lazy-vol3` on Linux and macOS, or `target\release\lazy-vol3.exe` on Windows. Run it directly or put it on your `PATH` to use the commands above. The release workflow targets Windows x86-64, Linux x86-64 and ARM64, and macOS x86-64 and ARM64. It packages a single executable with the README, licenses, and build information, and publishes a separate SHA-256 checksum.
 
 ## Capture and kernel support
 
@@ -57,7 +61,7 @@ When the existing sources have no matching ISF for an x86 Linux capture, lazy-vo
 
 The capture header shows the search, download, extraction, conversion, and verification stages. lazy-vol3 uses `dwarf2json` to convert the kernel's DWARF, checks the full kernel banner, and saves a `lazy-vol3-linux-<hash>.json.xz` beside the capture. It loads the ISF in the current session and reuses it on later opens. Downloads and intermediate files use temporary storage. Downloaded packages can be large and converting kernel DWARF can use several gigabytes of RAM.
 
-Keep `dwarf2json` beside the app when unpacking a release. For source builds, install it with `go install github.com/volatilityfoundation/dwarf2json@v0.9.0` and make it available on `PATH`, or set `LAZY_VOL3_DWARF2JSON` to the converter's executable path.
+Released executables include `dwarf2json`, so no separate install is needed. A source build uses `dwarf2json` from `PATH`, or the path in `LAZY_VOL3_DWARF2JSON`; install it with `go install github.com/volatilityfoundation/dwarf2json@v0.9.0`. To produce a self-contained source build, point `LAZY_VOL3_EMBED_DWARF2JSON` at the companion when running `cargo build --release`.
 
 Default search locations include `VOLRS_SYMBOL_PATH` (colon-separated), `$XDG_DATA_HOME/vol-rs/symbols` or `$HOME/.local/share/vol-rs/symbols`, and bundled symbols. The cache uses the first configured location below:
 

@@ -10,8 +10,24 @@ fn main() {
     println!("cargo:rerun-if-changed=symbols");
 
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR is set"));
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("symbols");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    println!("cargo:rerun-if-env-changed=LAZY_VOL3_EMBED_DWARF2JSON");
+    let embedded = out.join("dwarf2json.bin");
+    if let Some(source) = std::env::var_os("LAZY_VOL3_EMBED_DWARF2JSON") {
+        let source = root.join(source);
+        println!("cargo:rerun-if-changed={}", source.display());
+        let size = std::fs::copy(&source, &embedded).unwrap_or_else(|error| {
+            panic!(
+                "could not embed dwarf2json from {}: {error}",
+                source.display()
+            )
+        });
+        assert_ne!(size, 0, "the dwarf2json executable is empty");
+    } else {
+        std::fs::write(embedded, []).expect("could not clear embedded dwarf2json");
+    }
 
+    let root = root.join("symbols");
     let mut files = Vec::new();
     collect(&root, &root, &mut files);
     files.sort();

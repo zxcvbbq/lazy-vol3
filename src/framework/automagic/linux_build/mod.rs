@@ -5,6 +5,8 @@ mod packages;
 
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -24,6 +26,9 @@ use crate::{Result, VolatilityError};
 
 const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// The converter is built into release executables so no separate install is needed.
+static EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dwarf2json.bin"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildProgress {
@@ -79,8 +84,8 @@ pub(super) fn build(
     let kernel = packages::Kernel::parse(&found.banner)
         .ok_or_else(|| error("The capture does not contain a usable Linux kernel release"))?;
     let offline = crate::framework::cache::offline_for(context);
-    let converter = find_converter()?;
     let work = tempfile::tempdir()?;
+    let converter = find_converter(work.path())?;
     let mut build = Build {
         converter,
         work,
@@ -317,7 +322,7 @@ fn local_kernels(folder: &Path, finder: &SymbolFinder, release: &str) -> Vec<Pat
     paths
 }
 
-fn find_converter() -> Result<PathBuf> {
+fn find_converter(work: &Path) -> Result<PathBuf> {
     let name = if cfg!(windows) {
         "dwarf2json.exe"
     } else {
@@ -331,12 +336,28 @@ fn find_converter() -> Result<PathBuf> {
             ))
         });
     }
+    if !EMBEDDED.is_empty() {
+        let path = work.join(name);
+        unpack_converter(&path, EMBEDDED)?;
+        return Ok(path);
+    }
     let beside_app = std::env::current_exe()
         .ok()
         .map(|exe| exe.with_file_name(name));
     let path = std::env::var_os("PATH").unwrap_or_default();
-    beside_app.into_iter().chain(std::env::split_paths(&path).filter(|dir| dir.is_absolute()).map(|dir| dir.join(name)))
-        .find(|path| path.is_file()).ok_or_else(|| error(format!("{name} is required to build Linux symbols. Use the release archive or install dwarf2json on PATH")))
+    let on_path = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name));
+    beside_app.into_iter().chain(on_path).find(|path| path.is_file()).ok_or_else(|| {
+        error(format!("{name} is required to build Linux symbols. Use the release executable or install dwarf2json on PATH"))
+    })
+}
+
+fn unpack_converter(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::write(path, bytes)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
 }
 
 fn captured_identity(
@@ -474,5 +495,18 @@ mod tests {
         );
         assert!(contents.next().is_none());
         assert!(installed(root.path(), banner).is_some());
+    }
+
+    #[test]
+    fn unpacks_the_embedded_converter_into_the_work_directory() {
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("converter");
+        unpack_converter(&path, b"converter").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"converter");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o700,
+            0o700
+        );
     }
 }
