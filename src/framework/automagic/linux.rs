@@ -23,7 +23,7 @@ use crate::framework::symbols::intermed::{create_table, SymbolFinder, SymbolLoca
 use crate::framework::symbols::isf::IsfFile;
 
 /// The banner prefix every Linux kernel writes.
-const BANNER_PREFIX: &str = "Linux version ";
+pub(super) const BANNER_PREFIX: &str = "Linux version ";
 
 /// The signature of `init_task`'s command name, which is how the idle task is
 /// found in physical memory.

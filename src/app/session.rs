@@ -1,5 +1,6 @@
 //! One open capture, detected once and analysed as often as the user asks.
 
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::cli::{args::build_plugin_config, runner::configure_image};
@@ -115,6 +116,30 @@ impl Session {
 /// Prepare a capture for the terminal app.
 pub fn open(options: Launch) -> Result<Session> {
     Session::open(options)
+}
+
+/// Build missing Linux symbols beside the capture without opening the app.
+pub fn ensure_symbols(options: Launch) -> Result<()> {
+    options.validate()?;
+    let finder = options.symbol_finder();
+    let context = Arc::new(Context::new());
+    context
+        .config
+        .set("automagic.offline", ConfigValue::Bool(options.offline));
+    let mut last = None;
+    let mut show = |stage: automagic::BuildProgress| {
+        if last != Some(stage) {
+            last = Some(stage);
+            println!("{}", stage.status());
+            let _ = io::stdout().flush();
+        }
+    };
+    if let Some(path) =
+        automagic::build_missing_linux_symbols(&context, &options.image, &finder, &mut show)?
+    {
+        println!("{path}");
+    }
+    Ok(())
 }
 
 /// Recheck symbol sources while keeping the capture and its layers open.

@@ -201,6 +201,61 @@ fn reopening_linux_loads_a_generated_isf_beside_the_capture() {
 }
 
 #[test]
+fn symbols_flag_is_headless_and_reuses_a_matching_file() {
+    use sha2::{Digest, Sha256};
+
+    let root = Scratch::new();
+    let image = root.0.join("capture.raw");
+    let banner = "Linux version 6.71.19-lazy-headless #1 SMP";
+    let mut capture = vec![0; 0x6000];
+    capture[0x4000..0x4000 + banner.len()].copy_from_slice(banner.as_bytes());
+    fs::write(&image, capture).unwrap();
+    let run = |name: &str| {
+        process::Command::new(env!("CARGO_BIN_EXE_lazy-vol3"))
+            .current_dir(&root.0)
+            .args([name, "--symbols", "--offline"])
+            .output()
+            .unwrap()
+    };
+
+    let failed = run("capture.raw");
+    assert_eq!(failed.status.code(), Some(2), "{failed:?}");
+    assert!(!failed.stderr.is_empty());
+    assert!(!failed.stdout.contains(&0x1b) && !failed.stderr.contains(&0x1b));
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 1);
+
+    let hash = hex::encode(Sha256::digest(banner));
+    let output = root.0.join(format!("lazy-vol3-linux-{hash}.json.xz"));
+    let value = serde_json::json!({
+        "base_types": {"int": {"kind": "int", "size": 4, "signed": true, "endian": "little"}},
+        "user_types": {"task_struct": {"kind": "struct", "size": 20, "fields": {
+            "pid": {"offset": 0, "type": {"kind": "base", "name": "int"}}
+        }}},
+        "symbols": {
+            "linux_banner": {"address": 0xffff_ffff_8000_4000_u64, "constant_data": STANDARD.encode(banner)},
+            "init_task": {"address": 0xffff_ffff_8000_2000_u64},
+            "init_top_pgt": {"address": 0xffff_ffff_8000_3000_u64}
+        }
+    });
+    let mut packed = xz2::write::XzEncoder::new(fs::File::create(&output).unwrap(), 1);
+    serde_json::to_writer(&mut packed, &value).unwrap();
+    packed.finish().unwrap();
+
+    fs::write(root.0.join("other.raw"), [0; 0x4000]).unwrap();
+    let original_time = fs::metadata(&output).unwrap().modified().unwrap();
+    for name in ["capture.raw", "other.raw"] {
+        let result = run(name);
+        assert!(result.status.success(), "{result:?}");
+        assert!(result.stdout.is_empty() && result.stderr.is_empty());
+    }
+    assert_eq!(
+        fs::metadata(&output).unwrap().modified().unwrap(),
+        original_time
+    );
+    assert_eq!(fs::read_dir(&root.0).unwrap().count(), 3);
+}
+
+#[test]
 fn custom_must_be_an_existing_directory() {
     let root = Scratch::new();
     let image = root.0.join("capture.raw");

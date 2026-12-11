@@ -16,12 +16,32 @@ use lazy_vol3::ui;
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[derive(Parser)]
+#[command(
+    name = "lazy-vol3",
+    version,
+    about = "A terminal workspace for Volatility-compatible memory analysis"
+)]
+struct Args {
+    #[command(flatten)]
+    launch: Launch,
+    /// Build missing Linux symbols beside the capture and exit
+    #[arg(long)]
+    symbols: bool,
+}
+
 fn main() -> ExitCode {
-    let options = Launch::parse();
+    let Args { launch, symbols } = Args::parse();
     // Job failures are shown in the UI. Main-thread panics are printed after
     // the terminal guard has restored the screen.
     std::panic::set_hook(Box::new(|panic| log::error!("{panic}")));
-    let outcome = std::panic::catch_unwind(|| ui::launch(options, PluginRegistry::new()));
+    let outcome = std::panic::catch_unwind(|| {
+        if symbols {
+            lazy_vol3::app::ensure_symbols(launch)
+        } else {
+            ui::launch(launch, PluginRegistry::new())
+        }
+    });
     match outcome {
         Ok(Ok(())) => ExitCode::SUCCESS,
         Ok(Err(error)) => {

@@ -194,6 +194,40 @@ pub(crate) fn resolve_with_progress(
     }
 }
 
+/// Build a Linux symbol file beside the capture when none matches it.
+///
+/// Returns the path of a generated file. Symbol lookup uses the normal cache.
+pub fn build_missing_linux_symbols(
+    context: &Arc<Context>,
+    image: &Path,
+    finder: &SymbolFinder,
+    progress: &mut dyn FnMut(BuildProgress),
+) -> Result<Option<String>> {
+    let physical = stacker::stack_image(&context.layers, image)?.top_layer;
+    let Some(symbol_finder::BannerMatch {
+        found,
+        symbols: None,
+        ..
+    }) = symbol_finder::resolve_banner(
+        context,
+        &physical,
+        finder,
+        "linux",
+        linux::BANNER_PREFIX,
+        None,
+        |_| true,
+    )?
+    else {
+        return Ok(None);
+    };
+    let folder = finder
+        .linux_build_dir
+        .as_deref()
+        .ok_or_else(|| VolatilityError::Other("The capture has no containing folder".into()))?;
+    let (location, _) = linux_build::build(context, &physical, finder, folder, &found, progress)?;
+    Ok(Some(location.display()))
+}
+
 /// What an OS detector found.
 pub struct DetectedOs {
     /// The virtual layer built for the kernel, if paging was understood.

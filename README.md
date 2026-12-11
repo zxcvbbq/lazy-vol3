@@ -61,6 +61,15 @@ When the existing sources have no matching ISF for an x86 Linux capture, lazy-vo
 
 The capture header shows the search, download, extraction, conversion, and verification stages. lazy-vol3 uses `dwarf2json` to convert the kernel's DWARF, checks the full kernel banner, and saves a `lazy-vol3-linux-<hash>.json.xz` beside the capture. It loads the ISF in the current session and reuses it on later opens. Downloads and intermediate files use temporary storage. Downloaded packages can be large and converting kernel DWARF can use several gigabytes of RAM.
 
+To create that file without opening the app, pass `--symbols`:
+
+```sh
+lazy-vol3 capture.raw --symbols
+lazy-vol3 capture.raw --symbols --offline
+```
+
+When lazy-vol3 builds a symbol file, it prints progress and the path beside the capture, then exits. It exits quietly when it finds matching symbols or finds no Linux kernel banner. `--custom`, `--offline`, and the cache settings below apply as usual. A failed build exits with a nonzero status.
+
 Released executables include `dwarf2json`, so no separate install is needed. A source build uses `dwarf2json` from `PATH`, or the path in `LAZY_VOL3_DWARF2JSON`; install it with `go install github.com/volatilityfoundation/dwarf2json@v0.9.0`. To produce a self-contained source build, point `LAZY_VOL3_EMBED_DWARF2JSON` at the companion when running `cargo build --release`.
 
 Default search locations include `VOLRS_SYMBOL_PATH` (colon-separated), `$XDG_DATA_HOME/vol-rs/symbols` or `$HOME/.local/share/vol-rs/symbols`, and bundled symbols. The cache uses the first configured location below:
